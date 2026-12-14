@@ -81,12 +81,11 @@ case "$cmd" in
     "$CALX" check --target wasm32 packages/gpx_platform_web/gpx_platform_web.calx
     ;;
   test)
-    if [[ "$(uname -s)" == "Darwin" && ! -f "$ROOT/artifacts/native/libgpx_native.a" ]]; then
-      bash native/build.sh
-    fi
     if [[ ! -f "$ROOT/artifacts/native/libgpx_cross_native.dylib" && ! -f "$ROOT/artifacts/native/libgpx_cross_native.so" && ! -f "$ROOT/artifacts/native/gpx_cross_native.dll" ]]; then
       bash native/build_cross.sh
     fi
+    echo "[test] gpui_calx.calx"
+    run_calx_test gpui_calx.calx
     while IFS= read -r f; do
       echo "[test] $f"
       run_calx_test "$f"

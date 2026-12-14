@@ -9,10 +9,23 @@ copyright = "Copyright (c) 2026 jvz-devx"
 gpx = { path = "../gpx" }
 
 [c.macos]
-sources = ["../../native/src/gpx_calx_bridge.c"]
-include = ["../../native/include"]
-library_path = ["../../artifacts/native"]
-libraries = ["gpx_native"]
+sources = [
+  "../../native/src/gpx_calx_bridge.c",
+  "../../native/src/gpx_shaders_source.c",
+  "../../native/src/gpx_app.m",
+  "../../native/src/gpx_ax.m",
+  "../../native/src/gpx_cg.m",
+  "../../native/src/gpx_debug.m",
+  "../../native/src/gpx_image.m",
+  "../../native/src/gpx_metal.m",
+  "../../native/src/gpx_services.m",
+  "../../native/src/gpx_surface.m",
+  "../../native/src/gpx_text.m",
+  "../../native/src/gpx_window.m",
+]
+include = ["../../native/include", "../../native/src"]
+define = ["GPX_RUNTIME_SHADERS_ONLY"]
+flags = ["-fobjc-arc", "-fmodules"]
 frameworks = ["Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "Foundation", "ImageIO", "UniformTypeIdentifiers", "Carbon"]
 
 [c.linux]

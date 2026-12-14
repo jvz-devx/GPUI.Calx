@@ -1,0 +1,19 @@
+[package]
+name = "gpui_calx_examples"
+version = "0.1.0"
+description = "GPUI.Calx interactive example applications"
+
+[dependencies]
+gpx = { path = "../packages/gpx" }
+gpx_platform_headless = { path = "../packages/gpx_platform_headless" }
+gpx_platform_mac = { path = "../packages/gpx_platform_mac" }
+gpx_renderer_wgpu = { path = "../packages/gpx_renderer_wgpu" }
+gpx_platform_linux = { path = "../packages/gpx_platform_linux" }
+gpx_platform_windows = { path = "../packages/gpx_platform_windows" }
+gpx_platform_web = { path = "../packages/gpx_platform_web" }
+gpx_components = { path = "../packages/gpx_components" }
+gpx_kit = { path = "../packages/gpx_kit" }
+gpx_desktop = { path = "../packages/gpx_desktop" }
+gpx_devtools = { path = "../packages/gpx_devtools" }
+gpx_testing = { path = "../packages/gpx_testing" }
+gpx_lint = { path = "../packages/gpx_lint" }

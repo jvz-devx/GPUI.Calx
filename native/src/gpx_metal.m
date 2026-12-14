@@ -5,8 +5,10 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+#ifndef GPX_RUNTIME_SHADERS_ONLY
 extern const unsigned char gpx_metallib_data[];
 extern const unsigned char gpx_metallib_end[];
+#endif
 extern const char gpx_metal_source[];
 
 GpxCallbacks g_gpx_cb;
@@ -157,6 +159,7 @@ static void keep_scratch(NSMutableArray<GpxPathScratch*>* list, GpxPathScratch* 
 
 static id<MTLLibrary> load_library(id<MTLDevice> device, BOOL* fromSource) {
     NSError* err = nil;
+#ifndef GPX_RUNTIME_SHADERS_ONLY
     size_t size = (size_t)(gpx_metallib_end - gpx_metallib_data);
     if (size > 0) {
         dispatch_data_t data = dispatch_data_create(gpx_metallib_data, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
@@ -164,6 +167,7 @@ static id<MTLLibrary> load_library(id<MTLDevice> device, BOOL* fromSource) {
         if (lib) { *fromSource = NO; return lib; }
         NSLog(@"gpx: embedded metallib failed (%@); compiling shader source at runtime", err);
     }
+#endif
     NSString* src = [NSString stringWithUTF8String:gpx_metal_source];
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
     if (!lib) NSLog(@"gpx: runtime shader compile failed: %@", err);

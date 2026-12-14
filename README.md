@@ -19,54 +19,74 @@ Calx port of [GPUI.NET](https://github.com/jvz-devx/GPUI.NET) based on upstream 
 - `templates/gpx-app/`: Starter application template.
 - `packaging/`: Consumer smoke test and package verification scripts.
 
-## Quick start
+## Use in your project (`calx.toml`)
 
-```sh
-export CALX_BIN=/path/to/calx   # omit if calx is on PATH
-./gpx build-native              # macOS native Metal/CoreText/AppKit shim
-./gpx build-cross               # cross-platform Rust engine (wgpu, cosmic-text, winit, accesskit)
-./gpx build-web                 # freestanding WebAssembly bundle (artifacts/web/gpx_web.wasm)
-./gpx test                      # all 77 tests (packages, examples, Unicode 17.0.0, WASM/Chrome, Rust)
-./gpx verify-packages           # licenses, API snapshots, template, consumer, wasm32
-./gpx lint                      # static and architecture checks
-./gpx bench                     # release headless benchmarks
-./gpx run kit_gallery -- --live # launch interactive native window (add GPX_RENDERER=wgpu for wgpu/winit)
+Add `gpui_calx` as a Git dependency (no manual `make` or `cargo` build needed on macOS or headless hosts — the Objective-C/Metal shim compiles automatically via `[c.macos]`):
+
+```toml
+[package]
+name = "hello_gpui"
+version = "0.1.0"
+
+[dependencies]
+gpui_calx = { git = "https://github.com/jvz-devx/GPUI.Calx.git", tag = "v0.1.0" }
 ```
 
-## Example syntax
-
 ```calx
-impl View for CounterApp {
+import gpui_calx.{AppView, Element, Kit, UiCommand, ViewCx, mount_app, run_app, vstack}
+
+struct CounterApp {
+    count: i32 = 0
+}
+
+impl AppView for CounterApp {
     fn render(self, cx: mut ViewCx) -> Element {
         let k = Kit.from_cx(cx)
         return k.root(
             vstack([
-                k.button("Clicks: {self.count}").id("counter-btn").primary().on_click("counter::Increment").el(),
-                k.button("Decrement").id("dec-btn").secondary().on_click("counter::Decrement").el(),
-            ]).id("counter-root").size_full().center().gap_3().key_context("Counter")
+                k.button("Clicks: {self.count}").id("inc").primary().on_click("inc").el(),
+                k.button("Decrement").id("dec").secondary().on_click("dec").el(),
+            ]).size_full().center().gap_3()
         )
     }
 
     fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
-        if cmd.is_action("counter::Increment") {
+        if cmd.is_action("inc") {
             self.count += 1
             cx.notify()
-        } else if cmd.is_action("counter::Decrement") {
+        } else if cmd.is_action("dec") {
             self.count -= 1
             cx.notify()
         }
     }
 }
 
-@test
-fn test_counter_example() ! String {
-    var app = UiSession.mount(CounterApp(), 360.0, 240.0, "Counter")
-    try app.bind_key("up", "counter::Increment", "Counter")
-    try app.click_button("Clicks: 0")
-    try app.press("up up")
-    assert(app.view.count == 3)
-    try app.expect_button("Clicks: 3")
+fn main() {
+    _ = run_app(CounterApp(), "Counter", 360.0, 240.0)
 }
+
+@test
+fn test_counter() ! String {
+    var app = mount_app(CounterApp(), 360.0, 240.0, "Counter")
+    try app.click_button("Clicks: 0")
+    assert(app.view.inner.count == 1)
+    try app.expect_button("Clicks: 1")
+}
+```
+
+Run `calx run main.calx -- --live` to open an interactive window, or `calx test main.calx` to run headless UI tests.
+
+## Quick start (developing this repo)
+
+```sh
+export CALX_BIN=/path/to/calx   # omit if calx is on PATH
+./gpx build-cross               # optional: cross-platform Rust engine (wgpu, cosmic-text, winit, accesskit)
+./gpx build-web                 # optional: freestanding WebAssembly bundle (artifacts/web/gpx_web.wasm)
+./gpx test                      # all 78 tests (facade, packages, examples, Unicode 17.0.0, WASM/Chrome, Rust)
+./gpx verify-packages           # licenses, API snapshots, template, consumer, wasm32
+./gpx lint                      # static and architecture checks
+./gpx bench                     # release headless benchmarks
+./gpx run kit_gallery -- --live # launch interactive native window (add GPX_RENDERER=wgpu for wgpu/winit)
 ```
 
 ## Benchmarks

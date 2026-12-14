@@ -1,0 +1,207 @@
+/// Root package facade for `gpui_calx = { git = "https://github.com/jvz-devx/GPUI.Calx.git", tag = "v0.1.0" }`.
+/// Compiles and runs natively on macOS (AppKit + Metal via `[c.macos]`) and headlessly/software on Linux and Windows
+/// with zero external build scripts or Cargo toolchain required.
+import std.env.{args, os, variable}
+import gpx.accessibility.{AccessibilityRole as GpxAccessibilityRole}
+import gpx.color.{Rgba as GpxRgba, rgb as gpx_rgb, rgba as gpx_rgba}
+import gpx.element.{Element as GpxElement, UiCommand as GpxUiCommand}
+import gpx.focus.{FocusHandle as GpxFocusHandle}
+import gpx.geometry.{Bounds as GpxBounds, Point as GpxPoint, Size as GpxSize}
+import gpx.grid.{Length as GpxLength}
+import gpx.keymap.{KeyContext as GpxKeyContext}
+import gpx.style.{Background as GpxBackground, BoxShadow as GpxBoxShadow, StyleRefinement as GpxStyleRefinement}
+import gpx.text_style.{TextOverflow as GpxTextOverflow}
+import gpx.ui.{div as gpx_div, hstack as gpx_hstack, px as gpx_px, spacer as gpx_spacer, text as gpx_text, vstack as gpx_vstack}
+import gpx.view.{View, ViewCx as GpxViewCx}
+import gpx_components.{VirtualGridState as GpxVirtualGridState, handle_text_input_command as gpx_handle_text_input_command, render_text_input as gpx_render_text_input}
+import gpx_components.text_edit_model.{TextEditModel as GpxTextEditModel}
+import gpx_kit.{CommandPaletteItem as GpxCommandPaletteItem, Kit as GpxKit, KitTheme as GpxKitTheme, MenuItemSpec as GpxMenuItemSpec, TabItemSpec as GpxTabItemSpec, ToastItem as GpxToastItem, TreeNodeItem as GpxTreeNodeItem}
+import gpx_platform_headless.{TestAppContext as GpxTestAppContext}
+import gpx_platform_mac.{MacDesktopHost}
+import gpx_testing.{Loc as GpxLoc, MountedSession, UiSession as GpxUiSession}
+
+pub type Element = GpxElement
+pub type UiCommand = GpxUiCommand
+pub type ViewCx = GpxViewCx
+pub type Rgba = GpxRgba
+pub type Bounds = GpxBounds
+pub type Point = GpxPoint
+pub type Size = GpxSize
+pub type Length = GpxLength
+pub type AccessibilityRole = GpxAccessibilityRole
+pub type FocusHandle = GpxFocusHandle
+pub type KeyContext = GpxKeyContext
+pub type Background = GpxBackground
+pub type BoxShadow = GpxBoxShadow
+pub type StyleRefinement = GpxStyleRefinement
+pub type TextOverflow = GpxTextOverflow
+pub type Kit = GpxKit
+pub type KitTheme = GpxKitTheme
+pub type TabItemSpec = GpxTabItemSpec
+pub type ToastItem = GpxToastItem
+pub type TreeNodeItem = GpxTreeNodeItem
+pub type CommandPaletteItem = GpxCommandPaletteItem
+pub type MenuItemSpec = GpxMenuItemSpec
+pub type TextEditModel = GpxTextEditModel
+pub type VirtualGridState = GpxVirtualGridState
+pub type Loc = GpxLoc
+pub type UiSession = GpxUiSession
+pub type TestAppContext = GpxTestAppContext
+
+pub fn div() -> Element { return gpx_div() }
+pub fn text(s: String) -> Element { return gpx_text(s) }
+pub fn vstack(children: own List<Element>) -> Element { return gpx_vstack(children) }
+pub fn hstack(children: own List<Element>) -> Element { return gpx_hstack(children) }
+pub fn spacer() -> Element { return gpx_spacer() }
+pub fn px(v: f64) -> Length { return gpx_px(v) }
+pub fn rgb(hex: u32) -> Rgba { return gpx_rgb(hex) }
+pub fn rgba(hex: u32) -> Rgba { return gpx_rgba(hex) }
+
+pub fn handle_text_input_command(model: mut TextEditModel, target_id: String, cmd: UiCommand) -> bool {
+    return gpx_handle_text_input_command(mut model, target_id, cmd)
+}
+
+pub fn render_text_input(
+    id: String,
+    model: TextEditModel,
+    theme: KitTheme,
+    focus: FocusHandle? = none,
+    label: String = "",
+    focused: bool = false,
+) -> Element {
+    return gpx_render_text_input(id, model, theme.base, focus, label, focused)
+}
+
+/// View interface for external `gpui_calx` applications.
+pub interface AppView {
+    fn render(self, cx: mut ViewCx) -> Element
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx)
+}
+
+pub struct AppViewAdapter<V: AppView> {
+    pub inner: V
+}
+
+impl<V: AppView> View for AppViewAdapter<V> {
+    fn render(self, cx: mut ViewCx) -> Element {
+        return self.inner.render(mut cx)
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        self.inner.update(cmd, mut cx)
+    }
+}
+
+pub struct RunResult {
+    pub backend: String
+    pub frames_drawn: u64
+    pub primitives: usize
+}
+
+fn wants_live_loop() -> bool {
+    if (variable("GPX_LIVE") ?? String()) == "1" {
+        return true
+    }
+    for a in args() {
+        if a == "--live" {
+            return true
+        }
+    }
+    return false
+}
+
+/// Mounts an `AppView` in a headless Playwright-style `MountedSession` for `@test` verification.
+pub fn mount_app<V: AppView>(
+    view: own V,
+    width: f64 = 800.0,
+    height: f64 = 600.0,
+    title: String = "Test",
+    dark: bool = true,
+) -> MountedSession<AppViewAdapter<V>> {
+    return GpxUiSession.mount(AppViewAdapter { inner: view }, width, height, title, dark)
+}
+
+/// Runs an `AppView` on the native macOS AppKit/Metal host (pass `--live` or `GPX_LIVE=1` for an interactive window)
+/// or renders via the CPU software rasterizer on other hosts.
+pub fn run_app<V: AppView>(
+    view: own V,
+    title: String,
+    width: f64 = 800.0,
+    height: f64 = 600.0,
+    dark: bool = true,
+) -> RunResult {
+    return run_app_with_cx(view, ViewCx.new(dark), title, width, height)
+}
+
+pub fn run_app_with_cx<V: AppView>(
+    view: own V,
+    cx: own ViewCx,
+    title: String,
+    width: f64 = 800.0,
+    height: f64 = 600.0,
+) -> RunResult {
+    let adapter = AppViewAdapter { inner: view }
+    let env_r = (variable("GPX_RENDERER") ?? String()).to_lower_root().trim()
+    if os() == "macos" and env_r != "software" {
+        let live = wants_live_loop()
+        let renderer_kind = if env_r == "coregraphics" or env_r == "cg" { 1 } else { 0 }
+        let backend_name = if renderer_kind == 1 { String("macos:coregraphics") } else { String("macos:metal") }
+        var host = MacDesktopHost.open_with_cx(adapter, cx, title, width, height, not live, 0, renderer_kind)
+        if live {
+            host.run_loop()
+        } else {
+            _ = host.pump_events(0.01)
+            host.draw_frame()
+        }
+        let frames = host.frames_drawn
+        let prims = host.app.windows[0].scene.primitive_count()
+        host.close()
+        return RunResult { backend: backend_name, frames_drawn: frames, primitives: prims }
+    }
+    var cx_mut = cx
+    var app_ctx = GpxTestAppContext.new(f32.nearest(width), f32.nearest(height), 1.0f32)
+    _ = app_ctx.open_window(title)
+    cx_mut.states.begin_tracking()
+    let tree = adapter.render(mut cx_mut)
+    cx_mut.last_tracked_reads = cx_mut.states.end_tracking()
+    cx_mut.clear_dirty_after_render()
+    app_ctx.draw(tree)
+    let _pixels = app_ctx.app.windows[0].capture_software_frame()
+    return RunResult {
+        backend: String("software"),
+        frames_drawn: 1u64,
+        primitives: app_ctx.app.windows[0].scene.primitive_count(),
+    }
+}
+
+struct FacadeCounter {
+    count: i32 = 0
+}
+
+impl AppView for FacadeCounter {
+    fn render(self, cx: mut ViewCx) -> Element {
+        let k = Kit.from_cx(cx)
+        return k.root(
+            vstack([
+                k.button("Clicks: {self.count}").id("inc").primary().on_click("inc").el(),
+            ]).size_full().center().gap_3()
+        )
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if cmd.is_action("inc") {
+            self.count += 1
+            cx.notify()
+        }
+    }
+}
+
+@test
+fn test_gpui_calx_facade() ! String {
+    var app = mount_app(FacadeCounter(), 360.0, 240.0, "Facade")
+    try app.click_button("Clicks: 0")
+    assert(app.view.inner.count == 1)
+    try app.expect_button("Clicks: 1")
+    let res = run_app(FacadeCounter(), "FacadeSmoke", 320.0, 200.0)
+    assert(res.frames_drawn >= 1u64 and res.primitives > 0usize)
+}
