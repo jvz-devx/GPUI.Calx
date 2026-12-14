@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+find_calx() {
+  if [[ -n "${CALX_BIN:-}" && -x "${CALX_BIN}" ]]; then
+    echo "$CALX_BIN"
+    return 0
+  fi
+  if command -v calx >/dev/null 2>&1; then
+    command -v calx
+    return 0
+  fi
+  echo "error: calx compiler not found. Set CALX_BIN=/path/to/calx or add calx to PATH." >&2
+  exit 1
+}
+
+CALX="$(find_calx)"
+export CALX_BIN="$CALX"
+export DYLD_LIBRARY_PATH="$ROOT/artifacts/native${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$ROOT/artifacts/native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+run_calx_test() {
+  if ! "$CALX" test "$@"; then
+    "$CALX" clean >/dev/null 2>&1 || true
+    "$CALX" test "$@"
+  fi
+}
+
+PACKAGES=(
+  packages/gpx/gpx.calx
+  packages/gpx_cross_native/gpx_cross_native.calx
+  packages/gpx_platform_headless/gpx_platform_headless.calx
+  packages/gpx_platform_mac/gpx_platform_mac.calx
+  packages/gpx_renderer_wgpu/gpx_renderer_wgpu.calx
+  packages/gpx_platform_linux/gpx_platform_linux.calx
+  packages/gpx_platform_windows/gpx_platform_windows.calx
+  packages/gpx_platform_web/gpx_platform_web.calx
+  packages/gpx_components/gpx_components.calx
+  packages/gpx_kit/gpx_kit.calx
+  packages/gpx_desktop/gpx_desktop.calx
+  packages/gpx_devtools/gpx_devtools.calx
+  packages/gpx_testing/gpx_testing.calx
+  packages/gpx_lint/gpx_lint.calx
+)
+
+EXAMPLES=(
+  examples/counter/counter.calx
+  examples/actions_todo/actions_todo.calx
+  examples/canvas/canvas.calx
+  examples/style_gallery/style_gallery.calx
+  examples/kit_gallery/kit_gallery.calx
+  examples/workbench/workbench.calx
+  examples/notes/notes.calx
+  examples/inbox/inbox.calx
+  examples/testing_sample/testing_sample.calx
+)
+
+cmd="${1:-help}"
+shift || true
+
+cd "$ROOT"
+
+case "$cmd" in
+  build-native)
+    bash native/build.sh
+    ;;
+  build-cross)
+    bash native/build_cross.sh
+    ;;
+  build-web)
+    bash packages/gpx_platform_web/build_wasm.sh
+    ;;
+  check)
+    for f in "${PACKAGES[@]}" "${EXAMPLES[@]}" tests/integration_suite_tests.calx tests/unicode_linebreak_conformance_tests.calx; do
+      echo "[check] $f"
+      "$CALX" check "$f"
+    done
+    echo "[check wasm32] packages/gpx_platform_web/gpx_platform_web.calx"
+    "$CALX" check --target wasm32 packages/gpx_platform_web/gpx_platform_web.calx
+    ;;
+  test)
+    if [[ "$(uname -s)" == "Darwin" && ! -f "$ROOT/artifacts/native/libgpx_native.a" ]]; then
+      bash native/build.sh
+    fi
+    if [[ ! -f "$ROOT/artifacts/native/libgpx_cross_native.dylib" && ! -f "$ROOT/artifacts/native/libgpx_cross_native.so" && ! -f "$ROOT/artifacts/native/gpx_cross_native.dll" ]]; then
+      bash native/build_cross.sh
+    fi
+    while IFS= read -r f; do
+      echo "[test] $f"
+      run_calx_test "$f"
+    done < <(grep -l "@test" packages/*/*.calx | LC_ALL=C sort)
+    for f in "${EXAMPLES[@]}" tests/integration_suite_tests.calx; do
+      echo "[test] $f"
+      run_calx_test "$f"
+    done
+    echo "[test --release] tests/unicode_linebreak_conformance_tests.calx"
+    run_calx_test --release tests/unicode_linebreak_conformance_tests.calx
+    echo "[test] templates/gpx-app/main.calx"
+    (cd templates/gpx-app && run_calx_test main.calx)
+    echo "[test] packaging/consumer/main.calx"
+    (cd packaging/consumer && run_calx_test main.calx)
+    if [[ -f "$ROOT/artifacts/web/gpx_web.wasm" ]] && command -v node >/dev/null 2>&1; then
+      echo "[test wasm32+chrome] tests/web_wasm_runtime_test.mjs"
+      node "$ROOT/tests/web_wasm_runtime_test.mjs"
+    fi
+    if command -v cargo >/dev/null 2>&1 && [[ -f "$ROOT/native/gpx_cross_rs/Cargo.toml" ]]; then
+      echo "[test rust] native/gpx_cross_rs"
+      cargo test --manifest-path "$ROOT/native/gpx_cross_rs/Cargo.toml"
+    fi
+    ;;
+  run)
+    target="${1:-counter}"
+    shift || true
+    if [[ -f "examples/$target/$target.calx" ]]; then
+      "$CALX" run "examples/$target/$target.calx" -- "$@"
+    elif [[ -f "$target" ]]; then
+      "$CALX" run "$target" -- "$@"
+    else
+      echo "Unknown example or file: $target" >&2
+      exit 1
+    fi
+    ;;
+  bench)
+    bash bench/run-bench.sh
+    ;;
+  lint)
+    if [[ $# -gt 0 ]]; then
+      "$CALX" run tools/gpx_lint_cli.calx -- "$@"
+    else
+      files=()
+      while IFS= read -r f; do
+        files+=("$f")
+      done < <(find packages examples tests -name '*.calx' | LC_ALL=C sort)
+      "$CALX" run tools/gpx_lint_cli.calx -- "${files[@]}"
+    fi
+    ;;
+  api-export)
+    "$CALX" run tools/api_tool/api_export.calx
+    ;;
+  api-check)
+    "$CALX" run tools/api_tool/api_export.calx -- --check
+    ;;
+  preview)
+    "$CALX" run tools/preview/preview.calx -- "$@"
+    ;;
+  verify-packages)
+    bash packaging/verify-packages.sh
+    ;;
+  version)
+    bash packaging/version.sh
+    ;;
+  help|-h|--help)
+    cat <<'EOF'
+Usage: ./gpx <command> [args...]
+
+Commands:
+  build-native      Build macOS Objective-C/Metal native library (artifacts/native/)
+  build-cross       Build cross-platform Rust engine (wgpu/cosmic-text/winit/accesskit) & UniFFI bindings
+  build-web         Build freestanding WebAssembly bundle (artifacts/web/gpx_web.wasm)
+  check             Type-check all packages, examples, tests, and wasm32 web target
+  test              Run all package, example, integration, Unicode, template, consumer, and WASM/Chrome tests
+  run <name|file>   Run an example by name (counter, kit_gallery, workbench, ...) or a .calx file
+  bench             Run release headless benchmarks
+  lint [files...]   Run gpx_lint static & architecture checks
+  api-export        Regenerate api/*.txt public API snapshots
+  api-check         Verify api/*.txt snapshots match current package sources
+  preview [out.png] Render preview PNG artifact
+  verify-packages   Verify licenses, manifests, API snapshots, template, consumer, and wasm32
+  version           Print workspace version
+EOF
+    ;;
+  *)
+    echo "Unknown command: $cmd (try ./gpx help)" >&2
+    exit 1
+    ;;
+esac

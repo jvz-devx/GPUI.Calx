@@ -1,0 +1,10 @@
+[package]
+name = "gpx_renderer_wgpu"
+version = "0.1.0"
+description = "wgpu-native renderer backend and WGSL shader pipeline for GPUI.Calx"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }
+gpx_cross_native = { path = "../gpx_cross_native" }

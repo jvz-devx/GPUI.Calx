@@ -1,0 +1,63 @@
+# Public API snapshot for gpx_platform_mac
+
+## gpx_platform_mac.calx
+pub fn native_abi_version() -> i32
+pub fn check_url_native(url: String) -> bool
+pub fn current_appearance() -> WindowAppearance
+pub fn current_thermal_state() -> ThermalState
+pub fn current_power_mode() -> PowerMode
+pub fn current_scrollbar_settings() -> ScrollbarSettings
+pub fn set_cursor_native(style_id: i32)
+pub fn describe_cursor_native(style_id: i32) -> String
+pub fn use_named_clipboard_native(name: String)
+pub fn write_clipboard_native(text: String)
+pub fn read_clipboard_native() -> String?
+pub fn rasterize_svg_native(data: List<u8>, width: i32, height: i32) -> SoftwarePixels?
+pub fn describe_cursor(style_id: i32) -> String
+pub struct NativeMenuItem
+pub struct NativeMenu
+pub fn set_native_menus(menus: List<NativeMenu>)
+pub fn describe_native_menu(dock: bool = false) -> String
+pub fn perform_native_menu(path: String) -> i32
+pub fn describe_alert_native(level: i32, msg: String, detail: String, ok_label: String = "OK", cancel_label: String = "Cancel") -> String
+pub fn describe_prompt_native(files: bool, dirs: bool, multiple: bool, save: bool, prompt: String, dir: String = "", name: String = "") -> String
+pub struct MetalContext
+pub fn create() -> MetalContext
+pub fn release(mut self)
+pub fn drop(mut self)
+pub fn renderer_info(self) -> RendererInfo
+pub fn upload_atlas(mut self, atlas: mut SoftwareAtlas)
+pub fn remove_atlas_texture(mut self, kind: i32, index: u32)
+pub fn upload_surface(mut self, surface_id: u64, generation: u64, px: SoftwarePixels)
+pub fn render_scene_offscreen(
+pub fn render_quad_offscreen(
+pub struct MacTextSystem
+pub fn create() -> MacTextSystem
+pub fn drop(mut self)
+pub fn measure_line_width(self, font_id: FontId, text: String, size: f32) -> f32
+pub struct MacDesktopHost<V: View>
+pub fn open(view: own V, title: String, width: f64 = 800.0, height: f64 = 600.0, background_mode: bool = false, dark: bool = true, window_id: i32 = 0, renderer_kind: i32 = 0) -> MacDesktopHost<V>
+pub fn open_with_cx(view: own V, cx: own ViewCx, title: String, width: f64 = 800.0, height: f64 = 600.0, background_mode: bool = false, window_id: i32 = 0, renderer_kind: i32 = 0) -> MacDesktopHost<V>
+pub fn bind_key(mut self, spec: String, action: String, context: String = "") ! String
+pub fn sync_accessibility_tree(self)
+pub fn sync_ime_state(
+pub fn ime_first_rect_native(self, start: i32, end: i32) -> Bounds?
+pub fn dump_native_ax_tree(self) -> String
+pub fn perform_native_ax_action(self, label: String, action: i32 = 0) -> i32
+pub fn simulate_ime_insert(self, text: String)
+pub fn simulate_ime_insert_range(self, start_u16: i32, end_u16: i32, text: String)
+pub fn simulate_ime_mark(self, text: String)
+pub fn simulate_ime_unmark(self)
+pub fn draw_frame(mut self)
+pub fn pump_events(mut self, seconds: f64 = 0.016) -> usize
+pub fn post_click_native(self, x: f32, y: f32, button: i32 = 0)
+pub fn post_move_native(self, x: f32, y: f32)
+pub fn post_scroll_native(self, x: f32, y: f32, dx: f32, dy: f32)
+pub fn post_key_native(self, key_code: u16, chars: String = "", mods: u32 = 0u32)
+pub fn capture_window_pixels(self) -> SoftwarePixels?
+pub fn run_loop(mut self)
+pub fn close(mut self)
+
+## key_map.calx
+pub fn key_name_from_macos_keycode(code: u16, unmod_char: String = "") -> String
+pub fn keystroke_from_macos(code: u16, mod_bits: u32, chars: String, unmod: String) -> Keystroke

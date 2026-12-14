@@ -1,0 +1,11 @@
+[package]
+name = "gpx_platform_windows"
+version = "0.1.0"
+description = "Windows Win32, Direct3D 11, DirectWrite, and UI Automation backend for GPUI.Calx"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }
+gpx_cross_native = { path = "../gpx_cross_native" }
+gpx_renderer_wgpu = { path = "../gpx_renderer_wgpu" }

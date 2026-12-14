@@ -1,0 +1,1004 @@
+/// Full GPUI.Calx Component Kit: KitTheme, Overlay, FocusScope, RovingFocus, and all 19 controls + 100k DataGrid.
+import gpx.accessibility.{AccessibilityRole}
+import gpx.color.{Rgba, rgb}
+import gpx.element.{Element}
+import gpx.focus.{FocusHandle}
+import gpx.geometry.{Point, clamp_f32}
+import gpx.grid.{Length}
+import gpx.style.{BoxShadow, StyleRefinement, Theme}
+import gpx.view.{ViewCx}
+import gpx_components.{VirtualGridState, render_text_input}
+import gpx_components.text_edit_model.{TextEditModel}
+import key_display.{KeyDisplayOs, format_shortcut}
+
+pub enum ButtonVariant: u8 {
+    Primary = 0
+    Secondary = 1
+    Ghost = 2
+    Outline = 3
+    Danger = 4
+}
+
+pub enum ControlSize: u8 {
+    Sm = 0
+    Md = 1
+    Lg = 2
+}
+
+pub struct KitTheme {
+    pub base: Theme
+    pub corner_radius: f32 = 6.0f32
+    pub reduce_motion: bool = false
+    pub accent_override: Rgba? = none
+}
+
+impl KitTheme {
+    pub fn from_theme(theme: own Theme) -> KitTheme {
+        return KitTheme { base: theme, corner_radius: 6.0f32, reduce_motion: false, accent_override: none }
+    }
+
+    pub fn dark() -> KitTheme {
+        return KitTheme.from_theme(Theme.dark())
+    }
+
+    pub fn light() -> KitTheme {
+        return KitTheme.from_theme(Theme.light())
+    }
+
+    pub fn accent(self) -> Rgba {
+        return self.accent_override ?? self.base.accent
+    }
+}
+
+pub struct RovingFocus {
+    pub count: usize = 0
+    pub active_index: usize = 0
+    pub wrap: bool = true
+}
+
+impl RovingFocus {
+    pub fn move_next(mut self) -> usize {
+        if self.count == 0 { return 0usize }
+        if self.active_index + 1 < self.count {
+            self.active_index += 1
+        } else if self.wrap {
+            self.active_index = 0usize
+        }
+        return self.active_index
+    }
+
+    pub fn move_prev(mut self) -> usize {
+        if self.count == 0 { return 0usize }
+        if self.active_index > 0 {
+            self.active_index -= 1
+        } else if self.wrap {
+            self.active_index = self.count - 1
+        }
+        return self.active_index
+    }
+}
+
+pub struct ToastItem {
+    pub id: String
+    pub title: String
+    pub message: String
+    pub is_error: bool = false
+}
+
+impl ToastItem {
+    pub fn info(id: String, title: String, message: String) -> ToastItem {
+        return ToastItem { id: id.copy(), title: title.copy(), message: message.copy(), is_error: false }
+    }
+
+    pub fn error(id: String, title: String, message: String) -> ToastItem {
+        return ToastItem { id: id.copy(), title: title.copy(), message: message.copy(), is_error: true }
+    }
+}
+
+pub struct TreeNodeItem {
+    pub key: String
+    pub label: String
+    pub depth: i32 = 0
+    pub has_children: bool = false
+    pub expanded: bool = false
+    pub selected: bool = false
+}
+
+impl TreeNodeItem {
+    pub fn branch(key: String, label: String, depth: i32 = 0, expanded: bool = true, selected: bool = false) -> TreeNodeItem {
+        return TreeNodeItem { key: key.copy(), label: label.copy(), depth, has_children: true, expanded, selected }
+    }
+
+    pub fn leaf(key: String, label: String, depth: i32 = 0, selected: bool = false) -> TreeNodeItem {
+        return TreeNodeItem { key: key.copy(), label: label.copy(), depth, has_children: false, expanded: false, selected }
+    }
+}
+
+pub struct MenuItemSpec {
+    pub id: String
+    pub label: String
+    pub shortcut: String
+    pub disabled: bool = false
+}
+
+impl MenuItemSpec {
+    pub fn of(id: String, label: String, shortcut: String = "", disabled: bool = false) -> MenuItemSpec {
+        return MenuItemSpec { id: id.copy(), label: label.copy(), shortcut: shortcut.copy(), disabled }
+    }
+}
+
+pub struct TabItemSpec {
+    pub id: String
+    pub label: String
+    pub disabled: bool = false
+}
+
+impl TabItemSpec {
+    pub fn of(id: String, label: String, disabled: bool = false) -> TabItemSpec {
+        return TabItemSpec { id: id.copy(), label: label.copy(), disabled }
+    }
+}
+
+pub struct CommandPaletteItem {
+    pub id: String
+    pub title: String
+    pub category: String
+    pub shortcut: String
+}
+
+impl CommandPaletteItem {
+    pub fn of(id: String, title: String, category: String = "", shortcut: String = "") -> CommandPaletteItem {
+        return CommandPaletteItem { id: id.copy(), title: title.copy(), category: category.copy(), shortcut: shortcut.copy() }
+    }
+}
+
+/// Filters command palette entries by case-insensitive substring match.
+pub fn filter_palette_items(items: List<CommandPaletteItem>, query: String) -> List<CommandPaletteItem> {
+    let q = query.trim().to_lower_root()
+    if q.len() == 0 {
+        return items.copy()
+    }
+    var out = List<CommandPaletteItem>()
+    for it in items {
+        if it.title.to_lower_root().contains(q) or it.category.to_lower_root().contains(q) {
+            out.push(it.copy())
+        }
+    }
+    return out
+}
+
+/// Root container required for Kit overlays, dialogs, command palettes, and toasts.
+pub fn kit_root(content: own Element, overlays: own List<Element>, theme: KitTheme) -> Element {
+    var root = Element.div().id("kit-root").size_full().relative().bg(theme.base.background).text_color(theme.base.foreground).child(content)
+    for ov in overlays {
+        root = root.child(ov.copy().deferred(10))
+    }
+    return root
+}
+
+pub fn kit_button(
+    id: String,
+    label: String,
+    theme: KitTheme,
+    variant: ButtonVariant = ButtonVariant.Primary,
+    size: ControlSize = ControlSize.Md,
+    disabled: bool = false,
+    on_click_tag: String = "click",
+    payload: String = "",
+) -> Element {
+    let bg_c = match variant {
+        ButtonVariant.Primary => theme.accent(),
+        ButtonVariant.Secondary => theme.base.surface_elevated,
+        ButtonVariant.Danger => theme.base.danger,
+        ButtonVariant.Ghost => Rgba.transparent(),
+        ButtonVariant.Outline => Rgba.transparent(),
+    }
+    let fg_c = match variant {
+        ButtonVariant.Primary => theme.base.accent_foreground,
+        ButtonVariant.Danger => theme.base.accent_foreground,
+        _ => theme.base.foreground,
+    }
+    let px_v = match size { ControlSize.Sm => 8.0f32, ControlSize.Lg => 16.0f32, _ => 12.0f32 }
+    let py_v = match size { ControlSize.Sm => 4.0f32, ControlSize.Lg => 10.0f32, _ => 6.0f32 }
+
+    var hover = StyleRefinement.empty()
+    hover.opacity = some(0.9f32)
+    var active = StyleRefinement.empty()
+    active.opacity = some(0.8f32)
+
+    var el = Element.div().id(id).flex_row().items_center().justify_center().px_px(px_v).py_px(py_v).bg(bg_c).text_color(fg_c).rounded(Length.Px(theme.corner_radius)).role(AccessibilityRole.Button).aria_label(label).aria_disabled(disabled).text_child(label)
+    if variant == ButtonVariant.Outline {
+        el = el.border_1().border_color(theme.base.border)
+    }
+    if disabled {
+        el = el.opacity(0.5f32)
+    } else {
+        el = el.cursor_pointer().hover_style(hover).active_style(active).on_click(on_click_tag, payload)
+    }
+    return el
+}
+
+pub fn kit_checkbox(id: String, label: String, checked: bool, theme: KitTheme, on_click_tag: String = "") -> Element {
+    let tag = if on_click_tag.len() > 0 { on_click_tag.copy() } else { "{id}::toggle" }
+    let box_bg = if checked { theme.accent() } else { theme.base.surface }
+    let mark = if checked { String("✓") } else { String(" ") }
+    let box_el = Element.div().w_px(18.0f32).h_px(18.0f32).flex_row().items_center().justify_center().bg(box_bg).border_1().border_color(theme.base.border).rounded_sm().text_color(theme.base.accent_foreground).text_child(mark)
+    return Element.div().id(id).flex_row().items_center().gap_2().cursor_pointer().role(AccessibilityRole.Checkbox).aria_label(label).aria_checked(checked).on_click(tag, id).child(box_el).text_child(label)
+}
+
+pub fn kit_switch(id: String, label: String, checked: bool, theme: KitTheme, on_click_tag: String = "") -> Element {
+    let tag = if on_click_tag.len() > 0 { on_click_tag.copy() } else { "{id}::toggle" }
+    let track_bg = if checked { theme.accent() } else { theme.base.border }
+    let thumb = Element.div().size_px(14.0f32).bg(rgb(0xffffffu32)).rounded_full()
+    var track = Element.div().w_px(34.0f32).h_px(20.0f32).p_px(3.0f32).flex_row().items_center().bg(track_bg).rounded_full().child(thumb)
+    if checked {
+        track = track.justify_end()
+    } else {
+        track = track.justify_start()
+    }
+    return Element.div().id(id).flex_row().items_center().gap_2().cursor_pointer().role(AccessibilityRole.Switch).aria_label(label).aria_checked(checked).on_click(tag, id).child(track).text_child(label)
+}
+
+pub fn kit_radio_group(id: String, options: List<String>, selected_index: usize, theme: KitTheme, on_select_tag: String = "") -> Element {
+    let tag = if on_select_tag.len() > 0 { on_select_tag.copy() } else { "{id}::select" }
+    var group = Element.div().id(id).flex_col().gap_1().role(AccessibilityRole.RadioGroup)
+    for i in 0usize..options.len() {
+        let is_sel = i == selected_index
+        let dot_bg = if is_sel { theme.accent() } else { theme.base.surface }
+        let dot = Element.div().size_px(14.0f32).bg(dot_bg).border_1().border_color(theme.base.border).rounded_full()
+        let item = Element.div().id_indexed(id, i).flex_row().items_center().gap_2().cursor_pointer().role(AccessibilityRole.Radio).aria_label(options[i]).aria_checked(is_sel).on_click(tag, "{i}").child(dot).text_child(options[i])
+        group = group.child(item)
+    }
+    return group
+}
+
+pub fn kit_text_field(id: String, model: TextEditModel, theme: KitTheme, focus: FocusHandle? = none, label: String = "", focused: bool = false) -> Element {
+    return render_text_input(id, model, theme.base, focus, label, focused)
+}
+
+pub fn kit_text_area(id: String, model: TextEditModel, theme: KitTheme, height_px: f32 = 120.0f32, focus: FocusHandle? = none, label: String = "", focused: bool = false) -> Element {
+    return render_text_input(id, model, theme.base, focus, label, focused).h_px(height_px).items_start()
+}
+
+pub fn kit_progress_bar(id: String, value: f32, max_val: f32, theme: KitTheme, label: String = "Progress") -> Element {
+    let frac = if max_val > 0.0f32 { clamp_f32(value / max_val, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let fill = Element.div().h_full().w(Length.Fraction(frac)).bg(theme.accent()).rounded_full()
+    return Element.div().id(id).w_full().h_px(8.0f32).bg(theme.base.surface_elevated).rounded_full().overflow_hidden().role(AccessibilityRole.ProgressBar).aria_label(label).aria_numeric(f64(value), some(0.0), some(f64(max_val))).child(fill)
+}
+
+pub fn kit_slider(id: String, value: f32, min_val: f32, max_val: f32, theme: KitTheme, label: String = "Slider", on_change_tag: String = "", on_drag_tag: String = "") -> Element {
+    _ = on_change_tag
+    let dtag = if on_drag_tag.len() > 0 { on_drag_tag.copy() } else { "{id}::drag" }
+    let span = max_val - min_val
+    let frac = if span > 0.0f32 { clamp_f32((value - min_val) / span, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let fill = Element.div().h_full().w(Length.Fraction(frac)).bg(theme.accent()).rounded_full()
+    return Element.div().id(id).w_full().h_px(14.0f32).flex_row().items_center().bg(theme.base.surface_elevated).rounded_full().overflow_hidden().cursor_pointer().role(AccessibilityRole.Slider).aria_label(label).aria_numeric(f64(value), some(f64(min_val)), some(f64(max_val))).on_mouse_down(dtag).on_mouse_move(dtag).child(fill)
+}
+
+pub fn kit_numeric_up_down(id: String, value: f64, theme: KitTheme, dec_tag: String = "", inc_tag: String = "") -> Element {
+    let dtag = if dec_tag.len() > 0 { dec_tag.copy() } else { "{id}::dec" }
+    let itag = if inc_tag.len() > 0 { inc_tag.copy() } else { "{id}::inc" }
+    let dec = kit_button("{id}-dec", "-", theme, ButtonVariant.Secondary, ControlSize.Sm, false, dtag, id)
+    let val_el = Element.div().px_px(10.0f32).py_px(4.0f32).bg(theme.base.surface).border_1().border_color(theme.base.border).rounded_sm().text_child("{value}")
+    let inc = kit_button("{id}-inc", "+", theme, ButtonVariant.Secondary, ControlSize.Sm, false, itag, id)
+    return Element.div().id(id).flex_row().items_center().gap_1().child(dec).child(val_el).child(inc)
+}
+
+pub fn kit_expander(id: String, title: String, expanded: bool, body: own Element, theme: KitTheme, on_toggle_tag: String = "") -> Element {
+    let tag = if on_toggle_tag.len() > 0 { on_toggle_tag.copy() } else { "{id}::toggle" }
+    let glyph = if expanded { String("▾ ") } else { String("▸ ") }
+    let header = Element.div().id("{id}-hdr").flex_row().items_center().p_2().bg(theme.base.surface_elevated).rounded_sm().cursor_pointer().role(AccessibilityRole.Button).aria_label(title).aria_expanded(expanded).on_click(tag, id).text_child("{glyph}{title}")
+    var box_el = Element.div().id(id).flex_col().gap_1().child(header)
+    if expanded {
+        box_el = box_el.child(body)
+    }
+    return box_el
+}
+
+pub fn kit_select(id: String, options: List<String>, selected: usize, open: bool, theme: KitTheme, on_toggle_tag: String = "", on_pick_tag: String = "") -> Element {
+    let ttag = if on_toggle_tag.len() > 0 { on_toggle_tag.copy() } else { "{id}::toggle" }
+    let ptag = if on_pick_tag.len() > 0 { on_pick_tag.copy() } else { "{id}::pick" }
+    let cur = if selected < options.len() { options[selected].copy() } else { String("Select...") }
+    let trigger = Element.div().id("{id}-trigger").flex_row().items_center().justify_between().px_px(10.0f32).py_px(6.0f32).bg(theme.base.surface).border_1().border_color(theme.base.border).rounded_md().cursor_pointer().role(AccessibilityRole.ComboBox).aria_label(cur).aria_expanded(open).on_click(ttag, id).text_child("{cur} ▾")
+    var wrap = Element.div().id(id).relative().flex_col().gap_1().child(trigger)
+    if open {
+        var menu = Element.div().id("{id}-popup").absolute().left(Length.Px(0.0f32)).top(Length.Px(36.0f32)).w_full().deferred(50).flex_col().p_1().bg(theme.base.surface_elevated).border_1().border_color(theme.base.border).rounded_md().role(AccessibilityRole.List)
+        for i in 0usize..options.len() {
+            let opt = Element.div().id_indexed("{id}-opt", i).px_px(8.0f32).py_px(4.0f32).cursor_pointer().role(AccessibilityRole.ListItem).aria_label(options[i]).aria_selected(i == selected).on_click(ptag, "{i}").text_child(options[i])
+            menu = menu.child(opt)
+        }
+        wrap = wrap.child(menu)
+    }
+    return wrap
+}
+
+pub fn kit_tabs(id: String, tabs: List<TabItemSpec>, active_id: String, panel: own Element, theme: KitTheme, on_select_tag: String = "") -> Element {
+    let tag = if on_select_tag.len() > 0 { on_select_tag.copy() } else { "{id}::select" }
+    var bar = Element.div().id("{id}-bar").flex_row().gap_1().role(AccessibilityRole.TabList)
+    for t in tabs {
+        let is_act = t.id == active_id
+        let bg = if is_act { theme.accent() } else { theme.base.surface_elevated }
+        let fg = if is_act { theme.base.accent_foreground } else { theme.base.foreground }
+        let tab_el = Element.div().id("{id}-tab-{t.id}").px_px(12.0f32).py_px(6.0f32).bg(bg).text_color(fg).rounded_sm().cursor_pointer().role(AccessibilityRole.Tab).aria_label(t.label).aria_selected(is_act).aria_disabled(t.disabled).on_click(tag, t.id).text_child(t.label)
+        bar = bar.child(tab_el)
+    }
+    let body = Element.div().id("{id}-panel").flex_1().p_2().bg(theme.base.surface).border_1().border_color(theme.base.border).rounded_md().role(AccessibilityRole.TabPanel).child(panel)
+    return Element.div().id(id).flex_col().gap_2().flex_1().child(bar).child(body)
+}
+
+pub fn kit_list_box(id: String, items: List<String>, selected: usize?, theme: KitTheme, on_select_tag: String = "") -> Element {
+    let tag = if on_select_tag.len() > 0 { on_select_tag.copy() } else { "{id}::select" }
+    var list = Element.div().id(id).flex_col().gap_1().p_1().bg(theme.base.surface).border_1().border_color(theme.base.border).rounded_md().overflow_y_scroll().role(AccessibilityRole.List)
+    for i in 0usize..items.len() {
+        let is_sel = selected == some(i)
+        let row_bg = if is_sel { theme.accent() } else { Rgba.transparent() }
+        let row_fg = if is_sel { theme.base.accent_foreground } else { theme.base.foreground }
+        let row = Element.div().id_indexed(id, i).w_full().px_px(8.0f32).py_px(4.0f32).bg(row_bg).text_color(row_fg).rounded_sm().cursor_pointer().role(AccessibilityRole.ListItem).aria_label(items[i]).aria_selected(is_sel).on_click(tag, "{i}").text_child(items[i])
+        list = list.child(row)
+    }
+    return list
+}
+
+pub fn kit_tree(id: String, nodes: List<TreeNodeItem>, theme: KitTheme, on_activate_tag: String = "") -> Element {
+    let tag = if on_activate_tag.len() > 0 { on_activate_tag.copy() } else { "{id}::activate" }
+    var tree = Element.div().id(id).flex_col().gap_1().p_1().bg(theme.base.surface).border_1().border_color(theme.base.border).rounded_md().overflow_y_scroll().role(AccessibilityRole.Tree)
+    for n in nodes {
+        let indent = f32.nearest(n.depth) * 16.0f32 + 6.0f32
+        let prefix = if n.has_children { if n.expanded { String("▾ ") } else { String("▸ ") } } else { String("  ") }
+        let bg = if n.selected { theme.accent() } else { Rgba.transparent() }
+        let fg = if n.selected { theme.base.accent_foreground } else { theme.base.foreground }
+        let row = Element.div().id("{id}-{n.key}").w_full().px_px(indent).py_px(4.0f32).bg(bg).text_color(fg).rounded_sm().cursor_pointer().role(AccessibilityRole.TreeItem).aria_label(n.label).aria_selected(n.selected).on_click(tag, n.key).text_child("{prefix}{n.label}")
+        tree = tree.child(row)
+    }
+    return tree
+}
+
+/// Virtualized DataGrid rendering only visible rows from a dataset of any size (100k+ rows).
+pub fn kit_data_grid(
+    id: String,
+    grid_state: VirtualGridState,
+    headers: List<String>,
+    visible_rows: List<List<String>>,
+    theme: KitTheme,
+    on_cell_tag: String = "",
+) -> Element {
+    let tag = if on_cell_tag.len() > 0 { on_cell_tag.copy() } else { "{id}::cell" }
+    let (start_row, end_row) = grid_state.visible_row_range()
+    let max_render = if end_row > start_row { end_row - start_row } else { 0usize }
+    let row_limit = if visible_rows.len() < max_render { visible_rows.len() } else { max_render }
+    let col_prefix = "{id}-col"
+    let row_prefix = "{id}-row"
+    let sel_bg = theme.accent().opacity(0.28f32)
+    var table = Element.div().id(id).flex_col().flex_1().min_h_0().bg(theme.base.surface).border_1().border_color(theme.base.border).rounded_md().overflow_hidden().on_scroll("{id}::scroll").role(AccessibilityRole.Table)
+    var header_row = Element.div().id("{id}-hdr").w_full().flex_row().bg(theme.base.surface_elevated).border_1().border_color(theme.base.border).role(AccessibilityRole.Row)
+    for c in 0usize..headers.len() {
+        let cell = Element.div().id_indexed(col_prefix, c).flex_1().px_px(8.0f32).py_px(6.0f32).font_semibold().role(AccessibilityRole.ColumnHeader).text_child(headers[c])
+        header_row = header_row.child(cell)
+    }
+    table = table.child(header_row)
+
+    for offset in 0usize..row_limit {
+        let row_idx = start_row + offset
+        let ncols = visible_rows[offset].len()
+        var row_el = Element.div().id_indexed(row_prefix, row_idx).flex_shrink_0().w_full().h_px(grid_state.row_height).flex_row().items_center().role(AccessibilityRole.Row)
+        for col_idx in 0usize..ncols {
+            let is_sel = grid_state.selection.contains(row_idx, col_idx)
+            var is_editing = false
+            if let ed = grid_state.editing {
+                if ed.row == row_idx and ed.col == col_idx {
+                    is_editing = true
+                }
+            }
+            if is_editing {
+                let edit_cell = render_text_input("{id}-editor", grid_state.editor, theme.base, none, "Cell {row_idx},{col_idx}").flex_1()
+                row_el = row_el.child(edit_cell)
+            } else {
+                var cell = Element.div().id("{id}-cell-{row_idx}-{col_idx}").flex_1().px_px(8.0f32).py_px(4.0f32).role(AccessibilityRole.Cell).on_click(tag, "{row_idx}:{col_idx}").text_child(visible_rows[offset][col_idx])
+                if is_sel {
+                    cell = cell.bg(sel_bg)
+                }
+                row_el = row_el.child(cell)
+            }
+        }
+        table = table.child(row_el)
+    }
+    return table
+}
+
+pub fn kit_dialog(id: String, title: String, body: own Element, footer: own Element, theme: KitTheme) -> Element {
+    let sh = BoxShadow { color: Rgba.new(0.0f32, 0.0f32, 0.0f32, 0.45f32), offset: Point.new(0.0f32, 8.0f32), blur_radius: 24.0f32 }
+    let card = Element.div().id(id).w_px(420.0f32).flex_col().gap_3().p_4().bg(theme.base.surface_elevated).border_1().border_color(theme.base.border).rounded_lg().shadow(sh).role(AccessibilityRole.Dialog).aria_label(title).child(Element.div().text_lg().font_bold().text_child(title)).child(body).child(footer)
+    return Element.div().id("{id}-backdrop").absolute().inset_0().deferred(100).block_mouse().flex_row().items_center().justify_center().bg(Rgba.new(0.0f32, 0.0f32, 0.0f32, 0.5f32)).child(card)
+}
+
+pub fn kit_menu(id: String, items: List<MenuItemSpec>, theme: KitTheme, on_select_tag: String = "") -> Element {
+    let tag = if on_select_tag.len() > 0 { on_select_tag.copy() } else { "{id}::select" }
+    var menu = Element.div().id(id).flex_col().p_1().bg(theme.base.surface_elevated).border_1().border_color(theme.base.border).rounded_md().role(AccessibilityRole.Menu)
+    for it in items {
+        let sc = if it.shortcut.len() > 0 { format_shortcut(it.shortcut, KeyDisplayOs.Host) } else { String() }
+        let row = Element.div().id("{id}-{it.id}").flex_row().items_center().justify_between().px_px(10.0f32).py_px(6.0f32).cursor_pointer().role(AccessibilityRole.MenuItem).aria_label(it.label).aria_disabled(it.disabled).on_click(tag, it.id).text_child(it.label).child(Element.div().text_xs().text_color(theme.base.muted_foreground).text_child(sc))
+        menu = menu.child(row)
+    }
+    return menu
+}
+
+pub fn kit_command_palette(id: String, query: TextEditModel, items: List<CommandPaletteItem>, theme: KitTheme, on_run_tag: String = "") -> Element {
+    let tag = if on_run_tag.len() > 0 { on_run_tag.copy() } else { "{id}::run" }
+    let filtered = filter_palette_items(items, query.text)
+    let input_el = kit_text_field("{id}-search", query, theme, none, "Command search", true)
+    var list = Element.div().id("{id}-results").flex_col().gap_1().role(AccessibilityRole.List)
+    for it in filtered {
+        let sc = if it.shortcut.len() > 0 { format_shortcut(it.shortcut, KeyDisplayOs.Host) } else { String() }
+        let row = Element.div().id("{id}-cmd-{it.id}").flex_row().items_center().justify_between().px_px(8.0f32).py_px(6.0f32).cursor_pointer().role(AccessibilityRole.ListItem).aria_label(it.title).on_click(tag, it.id).text_child("{it.category}: {it.title}").child(Element.div().text_xs().text_color(theme.base.muted_foreground).text_child(sc))
+        list = list.child(row)
+    }
+    let body = Element.div().flex_col().gap_2().child(input_el).child(list)
+    let footer = Element.div().text_xs().text_color(theme.base.muted_foreground).text_child("{filtered.len()} commands")
+    return kit_dialog(id, "Command Palette", body, footer, theme)
+}
+
+pub fn kit_toast_stack(toasts: List<ToastItem>, theme: KitTheme) -> Element {
+    var stack = Element.div().id("kit-toasts").absolute().right(Length.Px(16.0f32)).bottom(Length.Px(16.0f32)).deferred(200).flex_col().gap_2()
+    for t in toasts {
+        let border_c = if t.is_error { theme.base.danger } else { theme.base.border }
+        let card = Element.div().id("toast-{t.id}").w_px(280.0f32).flex_col().gap_1().p_3().bg(theme.base.surface_elevated).border_1().border_color(border_c).rounded_md().role(AccessibilityRole.Status).aria_label(t.title).child(Element.div().font_semibold().text_child(t.title)).child(Element.div().text_sm().text_color(theme.base.muted_foreground).text_child(t.message))
+        stack = stack.child(card)
+    }
+    return stack
+}
+
+pub fn kit_splitter(id: String, left_pane: own Element, right_pane: own Element, split_ratio: f32, theme: KitTheme) -> Element {
+    let r = clamp_f32(split_ratio, 0.1f32, 0.9f32)
+    let left_wrap = Element.div().w(Length.Fraction(r)).h_full().child(left_pane)
+    let handle = Element.div().id("{id}-handle").w_px(4.0f32).h_full().bg(theme.base.border).role(AccessibilityRole.Splitter).aria_label("Splitter").on_mouse_down("{id}::drag").on_mouse_move("{id}::drag")
+    let right_wrap = Element.div().flex_1().h_full().child(right_pane)
+    return Element.div().id(id).size_full().flex_row().child(left_wrap).child(handle).child(right_wrap)
+}
+
+pub fn kit_date_picker(id: String, year: i32, month: i32, day: i32, theme: KitTheme, on_open_tag: String = "") -> Element {
+    let tag = if on_open_tag.len() > 0 { on_open_tag.copy() } else { "{id}::open" }
+    let label = "{year}-{month}-{day}"
+    return Element.div().id(id).flex_row().items_center().gap_2().px_px(10.0f32).py_px(6.0f32).bg(theme.base.surface).border_1().border_color(theme.base.border).rounded_md().role(AccessibilityRole.Button).aria_label("Date {label}").on_click(tag, id).text_child(label)
+}
+
+fn slug_id(prefix: String, raw: String) -> String {
+    let lower = raw.trim().to_lower_root()
+    var out = "{prefix}-"
+    for i in 0usize..lower.len() {
+        let b = lower.byte_at(i)
+        let is_alnum = (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8)
+        if is_alnum {
+            out.push_str(lower[i..i + 1usize])
+        } else if b == 32u8 or b == 45u8 or b == 95u8 {
+            out.push_str("-")
+        }
+    }
+    return out
+}
+
+// ============================================================================
+// Fluent Kit Builder API: `let k = Kit.from_cx(cx)` / `Kit.dark()`
+// ============================================================================
+
+pub struct ButtonBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub label_val: String
+    pub variant_val: ButtonVariant = ButtonVariant.Primary
+    pub size_val: ControlSize = ControlSize.Md
+    pub disabled_val: bool = false
+    pub click_tag: String
+    pub click_payload: String
+}
+
+impl ButtonBuilder {
+    pub fn id(own self, id: String) -> ButtonBuilder { var o = self; o.id_val = id.copy(); return o }
+    pub fn primary(own self) -> ButtonBuilder { var o = self; o.variant_val = ButtonVariant.Primary; return o }
+    pub fn secondary(own self) -> ButtonBuilder { var o = self; o.variant_val = ButtonVariant.Secondary; return o }
+    pub fn ghost(own self) -> ButtonBuilder { var o = self; o.variant_val = ButtonVariant.Ghost; return o }
+    pub fn outline(own self) -> ButtonBuilder { var o = self; o.variant_val = ButtonVariant.Outline; return o }
+    pub fn danger(own self) -> ButtonBuilder { var o = self; o.variant_val = ButtonVariant.Danger; return o }
+    pub fn sm(own self) -> ButtonBuilder { var o = self; o.size_val = ControlSize.Sm; return o }
+    pub fn md(own self) -> ButtonBuilder { var o = self; o.size_val = ControlSize.Md; return o }
+    pub fn lg(own self) -> ButtonBuilder { var o = self; o.size_val = ControlSize.Lg; return o }
+    pub fn disabled(own self, flag: bool = true) -> ButtonBuilder { var o = self; o.disabled_val = flag; return o }
+    pub fn on_click(own self, action: String, payload: String = "") -> ButtonBuilder {
+        var o = self
+        o.click_tag = action.copy()
+        o.click_payload = payload.copy()
+        return o
+    }
+    pub fn el(self) -> Element {
+        return kit_button(self.id_val, self.label_val, self.theme, self.variant_val, self.size_val, self.disabled_val, self.click_tag, self.click_payload)
+    }
+}
+
+pub struct CheckboxBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub label_val: String
+    pub checked_val: bool
+    pub change_tag: String
+    custom_tag: bool = false
+}
+
+impl CheckboxBuilder {
+    pub fn id(own self, id: String) -> CheckboxBuilder {
+        var o = self
+        o.id_val = id.copy()
+        if not o.custom_tag {
+            o.change_tag = "{id}::toggle"
+        }
+        return o
+    }
+    pub fn on_change(own self, action: String) -> CheckboxBuilder {
+        var o = self
+        o.change_tag = action.copy()
+        o.custom_tag = true
+        return o
+    }
+    pub fn el(self) -> Element {
+        return kit_checkbox(self.id_val, self.label_val, self.checked_val, self.theme, self.change_tag)
+    }
+}
+
+pub struct SwitchBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub label_val: String
+    pub checked_val: bool
+    pub change_tag: String
+    custom_tag: bool = false
+}
+
+impl SwitchBuilder {
+    pub fn id(own self, id: String) -> SwitchBuilder {
+        var o = self
+        o.id_val = id.copy()
+        if not o.custom_tag {
+            o.change_tag = "{id}::toggle"
+        }
+        return o
+    }
+    pub fn on_change(own self, action: String) -> SwitchBuilder {
+        var o = self
+        o.change_tag = action.copy()
+        o.custom_tag = true
+        return o
+    }
+    pub fn el(self) -> Element {
+        return kit_switch(self.id_val, self.label_val, self.checked_val, self.theme, self.change_tag)
+    }
+}
+
+pub struct RadioGroupBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub options_val: List<String>
+    pub selected_val: usize
+    pub select_tag: String
+}
+
+impl RadioGroupBuilder {
+    pub fn on_select(own self, action: String) -> RadioGroupBuilder { var o = self; o.select_tag = action.copy(); return o }
+    pub fn el(self) -> Element {
+        return kit_radio_group(self.id_val, self.options_val, self.selected_val, self.theme, self.select_tag)
+    }
+}
+
+pub struct TextFieldBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub model_val: TextEditModel
+    pub focus_val: FocusHandle? = none
+    pub label_val: String
+    pub focused_val: bool = false
+}
+
+impl TextFieldBuilder {
+    pub fn label(own self, label: String) -> TextFieldBuilder { var o = self; o.label_val = label.copy(); return o }
+    pub fn focus(own self, handle: FocusHandle) -> TextFieldBuilder { var o = self; o.focus_val = some(handle); return o }
+    pub fn focused(own self, is_focused: bool = true) -> TextFieldBuilder { var o = self; o.focused_val = is_focused; return o }
+    pub fn el(self) -> Element {
+        return kit_text_field(self.id_val, self.model_val, self.theme, self.focus_val, self.label_val, self.focused_val)
+    }
+}
+
+pub struct TextAreaBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub model_val: TextEditModel
+    pub height_val: f32 = 120.0f32
+    pub focus_val: FocusHandle? = none
+    pub label_val: String
+    pub focused_val: bool = false
+}
+
+impl TextAreaBuilder {
+    pub fn height(own self, px: f64) -> TextAreaBuilder { var o = self; o.height_val = f32.nearest(px); return o }
+    pub fn label(own self, label: String) -> TextAreaBuilder { var o = self; o.label_val = label.copy(); return o }
+    pub fn focus(own self, handle: FocusHandle) -> TextAreaBuilder { var o = self; o.focus_val = some(handle); return o }
+    pub fn focused(own self, is_focused: bool = true) -> TextAreaBuilder { var o = self; o.focused_val = is_focused; return o }
+    pub fn el(self) -> Element {
+        return kit_text_area(self.id_val, self.model_val, self.theme, self.height_val, self.focus_val, self.label_val, self.focused_val)
+    }
+}
+
+pub struct ProgressBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub value_val: f32
+    pub max_val: f32 = 100.0f32
+    pub label_val: String
+}
+
+impl ProgressBuilder {
+    pub fn max(own self, v: f64) -> ProgressBuilder { var o = self; o.max_val = f32.nearest(v); return o }
+    pub fn label(own self, label: String) -> ProgressBuilder { var o = self; o.label_val = label.copy(); return o }
+    pub fn el(self) -> Element {
+        return kit_progress_bar(self.id_val, self.value_val, self.max_val, self.theme, self.label_val)
+    }
+}
+
+pub struct SliderBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub value_val: f32
+    pub min_val: f32 = 0.0f32
+    pub max_val: f32 = 100.0f32
+    pub label_val: String
+    pub change_tag: String
+    pub drag_tag: String = ""
+}
+
+impl SliderBuilder {
+    pub fn range(own self, min_v: f64, max_v: f64) -> SliderBuilder {
+        var o = self
+        o.min_val = f32.nearest(min_v)
+        o.max_val = f32.nearest(max_v)
+        return o
+    }
+    pub fn label(own self, label: String) -> SliderBuilder { var o = self; o.label_val = label.copy(); return o }
+    pub fn on_change(own self, action: String) -> SliderBuilder { var o = self; o.change_tag = action.copy(); return o }
+    pub fn on_drag(own self, action: String) -> SliderBuilder { var o = self; o.drag_tag = action.copy(); return o }
+    pub fn el(self) -> Element {
+        return kit_slider(self.id_val, self.value_val, self.min_val, self.max_val, self.theme, self.label_val, self.change_tag, self.drag_tag)
+    }
+}
+
+pub struct SelectBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub options_val: List<String>
+    pub selected_val: usize = 0
+    pub open_val: bool = false
+    pub toggle_tag: String
+    pub pick_tag: String
+}
+
+impl SelectBuilder {
+    pub fn selected(own self, idx: usize) -> SelectBuilder { var o = self; o.selected_val = idx; return o }
+    pub fn open(own self, flag: bool = true) -> SelectBuilder { var o = self; o.open_val = flag; return o }
+    pub fn on_toggle(own self, action: String) -> SelectBuilder { var o = self; o.toggle_tag = action.copy(); return o }
+    pub fn on_pick(own self, action: String) -> SelectBuilder { var o = self; o.pick_tag = action.copy(); return o }
+    pub fn el(self) -> Element {
+        return kit_select(self.id_val, self.options_val, self.selected_val, self.open_val, self.theme, self.toggle_tag, self.pick_tag)
+    }
+}
+
+pub struct ListBoxBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub items_val: List<String>
+    pub selected_val: usize? = none
+    pub select_tag: String
+}
+
+impl ListBoxBuilder {
+    pub fn selected(own self, idx: usize) -> ListBoxBuilder { var o = self; o.selected_val = some(idx); return o }
+    pub fn selected_opt(own self, idx: usize?) -> ListBoxBuilder { var o = self; o.selected_val = idx; return o }
+    pub fn on_select(own self, action: String) -> ListBoxBuilder { var o = self; o.select_tag = action.copy(); return o }
+    pub fn el(self) -> Element {
+        return kit_list_box(self.id_val, self.items_val, self.selected_val, self.theme, self.select_tag)
+    }
+}
+
+pub struct DataGridBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub state_val: VirtualGridState
+    pub headers_val: List<String>
+    pub rows_val: List<List<String>>
+    pub cell_tag: String
+}
+
+impl DataGridBuilder {
+    pub fn headers(own self, h: own List<String>) -> DataGridBuilder { var o = self; o.headers_val = h; return o }
+    pub fn rows(own self, r: own List<List<String>>) -> DataGridBuilder { var o = self; o.rows_val = r; return o }
+    pub fn on_cell(own self, action: String) -> DataGridBuilder { var o = self; o.cell_tag = action.copy(); return o }
+    pub fn el(self) -> Element {
+        return kit_data_grid(self.id_val, self.state_val, self.headers_val, self.rows_val, self.theme, self.cell_tag)
+    }
+}
+
+pub struct DialogBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub title_val: String
+    pub body_el: Element
+    pub footer_el: Element
+}
+
+impl DialogBuilder {
+    pub fn body(own self, el: own Element) -> DialogBuilder { var o = self; o.body_el = el; return o }
+    pub fn footer(own self, el: own Element) -> DialogBuilder { var o = self; o.footer_el = el; return o }
+    pub fn el(own self) -> Element {
+        return kit_dialog(self.id_val, self.title_val, self.body_el, self.footer_el, self.theme)
+    }
+}
+
+pub struct SplitterBuilder {
+    pub theme: KitTheme
+    pub id_val: String
+    pub left_el: Element
+    pub right_el: Element
+    pub ratio_val: f32 = 0.5f32
+}
+
+impl SplitterBuilder {
+    pub fn ratio(own self, r: f64) -> SplitterBuilder { var o = self; o.ratio_val = f32.nearest(r); return o }
+    pub fn el(own self) -> Element {
+        return kit_splitter(self.id_val, self.left_el, self.right_el, self.ratio_val, self.theme)
+    }
+}
+
+/// Scoped theme handle for ergonomic, zero-boilerplate control construction.
+pub struct Kit {
+    pub theme: KitTheme
+}
+
+impl Kit {
+    pub fn new(theme: KitTheme) -> Kit {
+        return Kit { theme: theme.copy() }
+    }
+
+    pub fn dark() -> Kit {
+        return Kit { theme: KitTheme.dark() }
+    }
+
+    pub fn light() -> Kit {
+        return Kit { theme: KitTheme.light() }
+    }
+
+    pub fn from_theme(theme: Theme) -> Kit {
+        return Kit { theme: KitTheme.from_theme(theme.copy()) }
+    }
+
+    pub fn from_cx(cx: ViewCx) -> Kit {
+        var kt = KitTheme.from_theme(cx.theme.copy())
+        kt.accent_override = cx.accent_override
+        return Kit { theme: kt }
+    }
+
+    pub fn accent(own self, c: Rgba) -> Kit {
+        var o = self
+        o.theme.accent_override = some(c)
+        return o
+    }
+
+    pub fn radius(own self, px: f64) -> Kit {
+        var o = self
+        o.theme.corner_radius = f32.nearest(px)
+        return o
+    }
+
+    pub fn root(self, content: own Element) -> Element {
+        return kit_root(content, List<Element>(), self.theme)
+    }
+
+    pub fn root_overlays(self, content: own Element, overlays: own List<Element>) -> Element {
+        return kit_root(content, overlays, self.theme)
+    }
+
+    pub fn card(self, children: own List<Element>) -> Element {
+        return Element.div().flex_col().gap_2().p_3().bg(self.theme.base.surface).border_1().border_color(self.theme.base.border).rounded(Length.Px(self.theme.corner_radius)).items(children)
+    }
+
+    pub fn section(self, title: String, children: own List<Element>) -> Element {
+        let header = Element.div().text_sm().font_semibold().text_color(self.theme.base.muted_foreground).text_child(title)
+        let box_el = Element.div().flex_col().gap_2().p_3().bg(self.theme.base.surface).border_1().border_color(self.theme.base.border).rounded(Length.Px(self.theme.corner_radius)).child(header)
+        return box_el.items(children)
+    }
+
+    pub fn toolbar(self, children: own List<Element>) -> Element {
+        return Element.div().w_full().flex_row().items_center().gap_2().p_2().bg(self.theme.base.surface_elevated).border_1().border_color(self.theme.base.border).rounded(Length.Px(self.theme.corner_radius)).items(children)
+    }
+
+    pub fn button(self, label: String) -> ButtonBuilder {
+        return ButtonBuilder {
+            theme: self.theme.copy(),
+            id_val: slug_id("btn", label),
+            label_val: label.copy(),
+            click_tag: String("click"),
+            click_payload: String(),
+        }
+    }
+
+    pub fn primary_btn(self, label: String, action: String) -> Element {
+        return self.button(label).primary().on_click(action).el()
+    }
+
+    pub fn secondary_btn(self, label: String, action: String) -> Element {
+        return self.button(label).secondary().on_click(action).el()
+    }
+
+    pub fn danger_btn(self, label: String, action: String) -> Element {
+        return self.button(label).danger().on_click(action).el()
+    }
+
+    pub fn checkbox(self, label: String, checked: bool) -> CheckboxBuilder {
+        let cid = slug_id("chk", label)
+        return CheckboxBuilder {
+            theme: self.theme.copy(),
+            id_val: cid.copy(),
+            label_val: label.copy(),
+            checked_val: checked,
+            change_tag: "{cid}::toggle",
+        }
+    }
+
+    pub fn switch(self, label: String, checked: bool) -> SwitchBuilder {
+        let sid = slug_id("sw", label)
+        return SwitchBuilder {
+            theme: self.theme.copy(),
+            id_val: sid.copy(),
+            label_val: label.copy(),
+            checked_val: checked,
+            change_tag: "{sid}::toggle",
+        }
+    }
+
+    pub fn radio_group(self, id: String, options: own List<String>, selected: usize = 0usize) -> RadioGroupBuilder {
+        return RadioGroupBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            options_val: options,
+            selected_val: selected,
+            select_tag: "{id}::select",
+        }
+    }
+
+    pub fn text_field(self, id: String, model: TextEditModel) -> TextFieldBuilder {
+        return TextFieldBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            model_val: model.copy(),
+            label_val: String(),
+        }
+    }
+
+    pub fn text_area(self, id: String, model: TextEditModel) -> TextAreaBuilder {
+        return TextAreaBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            model_val: model.copy(),
+            label_val: String(),
+        }
+    }
+
+    pub fn progress(self, id: String, value: f64) -> ProgressBuilder {
+        return ProgressBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            value_val: f32.nearest(value),
+            label_val: String("Progress"),
+        }
+    }
+
+    pub fn slider(self, id: String, value: f64) -> SliderBuilder {
+        return SliderBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            value_val: f32.nearest(value),
+            label_val: String("Slider"),
+            change_tag: "{id}::change",
+        }
+    }
+
+    pub fn numeric(self, id: String, value: f64, dec_tag: String = "", inc_tag: String = "") -> Element {
+        return kit_numeric_up_down(id, value, self.theme, dec_tag, inc_tag)
+    }
+
+    pub fn expander(self, id: String, title: String, expanded: bool, body: own Element, on_toggle: String = "") -> Element {
+        return kit_expander(id, title, expanded, body, self.theme, on_toggle)
+    }
+
+    pub fn select(self, id: String, options: own List<String>, selected: usize = 0usize) -> SelectBuilder {
+        return SelectBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            options_val: options,
+            selected_val: selected,
+            toggle_tag: "{id}::toggle",
+            pick_tag: "{id}::pick",
+        }
+    }
+
+    pub fn tabs(self, id: String, tabs: List<TabItemSpec>, active_id: String, panel: own Element, on_select: String = "") -> Element {
+        return kit_tabs(id, tabs, active_id, panel, self.theme, on_select)
+    }
+
+    pub fn list_box(self, id: String, items: own List<String>) -> ListBoxBuilder {
+        return ListBoxBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            items_val: items,
+            select_tag: "{id}::select",
+        }
+    }
+
+    pub fn tree(self, id: String, nodes: List<TreeNodeItem>, on_activate: String = "") -> Element {
+        return kit_tree(id, nodes, self.theme, on_activate)
+    }
+
+    pub fn data_grid(self, id: String, grid_state: VirtualGridState) -> DataGridBuilder {
+        return DataGridBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            state_val: grid_state.copy(),
+            headers_val: List<String>(),
+            rows_val: List<List<String>>(),
+            cell_tag: "{id}::cell",
+        }
+    }
+
+    pub fn dialog(self, id: String, title: String) -> DialogBuilder {
+        return DialogBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            title_val: title.copy(),
+            body_el: Element.div(),
+            footer_el: Element.div(),
+        }
+    }
+
+    pub fn menu(self, id: String, items: List<MenuItemSpec>, on_select: String = "") -> Element {
+        return kit_menu(id, items, self.theme, on_select)
+    }
+
+    pub fn command_palette(self, id: String, query: TextEditModel, items: List<CommandPaletteItem>, on_run: String = "") -> Element {
+        return kit_command_palette(id, query, items, self.theme, on_run)
+    }
+
+    pub fn toasts(self, items: List<ToastItem>) -> Element {
+        return kit_toast_stack(items, self.theme)
+    }
+
+    pub fn splitter(self, id: String, left_pane: own Element, right_pane: own Element) -> SplitterBuilder {
+        return SplitterBuilder {
+            theme: self.theme.copy(),
+            id_val: id.copy(),
+            left_el: left_pane,
+            right_el: right_pane,
+        }
+    }
+
+    pub fn date_picker(self, id: String, year: i32, month: i32, day: i32, on_open: String = "") -> Element {
+        return kit_date_picker(id, year, month, day, self.theme, on_open)
+    }
+}
+
+@test
+fn test_kit_controls_and_palette() {
+    let k = Kit.dark().accent(rgb(0x3b82f6u32))
+    let btn = k.button("Save").id("ok").primary().lg().on_click("save").el()
+    assert(btn.props.role == some(AccessibilityRole.Button))
+    let items: List<CommandPaletteItem> = [
+        CommandPaletteItem.of("theme", "Switch Theme", "Appearance", "secondary-t"),
+        CommandPaletteItem.of("quit", "Quit App", "App", "secondary-q"),
+    ]
+    let matched = filter_palette_items(items, "theme")
+    assert(matched.len() == 1 and matched[0].id == "theme")
+    let root = k.root_overlays(btn, [k.command_palette("cmd", TextEditModel.new("theme"), items)])
+    assert(root.children.len() == 2)
+}

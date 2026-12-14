@@ -1,0 +1,949 @@
+# Public API snapshot for gpx
+
+## accessibility.calx
+pub enum AccessibilityRole: i32
+pub fn ax_role_name(self) -> String
+pub enum AccessibilityAction: i32
+pub struct AccessibilityNode
+pub fn new(id: String, role: AccessibilityRole, label: String) -> AccessibilityNode
+pub fn new_owned(id: own String, role: AccessibilityRole, label: own String) -> AccessibilityNode
+pub struct AccessibilityTree
+pub fn new() -> AccessibilityTree
+pub fn clear(mut self)
+pub fn add_node(mut self, node: own AccessibilityNode) -> i32
+pub fn find_by_id(self, id: String) -> AccessibilityNode?
+pub fn find_by_role(self, role: AccessibilityRole) -> List<AccessibilityNode>
+pub fn hit_test(self, p: Point) -> AccessibilityNode?
+
+## actions.calx
+pub interface Action
+pub struct NamedAction
+pub fn new(name: String, payload: String = String()) -> NamedAction
+pub struct ActionDescriptor
+pub struct ActionRegistry
+pub fn new() -> ActionRegistry
+pub fn register(mut self, name: String, documentation: String = String())
+pub fn register_alias(mut self, alias: String, canonical_name: String)
+pub fn resolve_name(self, name: String) -> String
+pub fn is_registered(self, name: String) -> bool
+pub fn all_names(self) -> List<String>
+
+## animation.calx
+pub const TAU: f32 = 6.283185307179586f32
+pub const PI: f32 = 3.141592653589793f32
+pub enum EasingKind
+pub fn evaluate(self, t: f32) -> f32
+pub fn ease_linear(t: f32) -> f32
+pub fn ease_quadratic(t: f32) -> f32
+pub fn ease_in_out(t: f32) -> f32
+pub fn ease_out_quint(t: f32) -> f32
+pub fn heartbeat(t: f32) -> f32
+pub fn pulsating_between(min: f32, max: f32, t: f32) -> f32
+pub struct Animation
+pub fn from_ms(ms: i64) -> Animation
+pub fn from_ns(ns: i64) -> Animation
+pub fn repeat(self) -> Animation
+pub fn repeat_synced(self) -> Animation
+pub fn with_easing(self, easing: EasingKind) -> Animation
+pub fn with_max_fps(self, fps: f32) -> Animation
+pub fn with_steps(self, steps: i32) -> Animation
+pub fn sample(self, elapsed_ns: i64, reduce_motion: bool) -> (f32, bool)
+pub struct SpringState
+pub struct SpringConfig
+pub fn default_spring() -> SpringConfig
+pub fn canonical(self) -> (f32, f32)
+pub fn propagator(self, dt: f32) -> (f32, f32, f32, f32)
+pub fn step(self, state: SpringState, target: f32, dt: f32) -> SpringState
+pub fn is_settled(self, state: SpringState, target: f32, epsilon: f32) -> bool
+pub enum SpringPlayback: u8
+pub struct SpringAnimation
+pub fn new(config: SpringConfig) -> SpringAnimation
+pub fn to(self, target: f32) -> SpringAnimation
+pub fn from(self, initial: f32) -> SpringAnimation
+
+## app.calx
+pub struct App
+pub fn new() -> App
+pub fn now_ns(self) -> i64
+pub fn set_theme(mut self, theme: own Theme)
+pub fn bind_key(mut self, keys: String, action_name: String, context: String? = none, is_macos: bool = true) ! String
+pub fn unbind_key(mut self, keys: String, action_name: String, context: String? = none, is_macos: bool = true) ! String
+pub fn open_window(mut self, options: WindowOptions) -> WindowId
+pub fn close_window(mut self, id: WindowId) -> bool
+pub fn window_index(self, id: WindowId) -> usize?
+pub fn refresh_all_windows(mut self)
+pub fn write_to_clipboard(mut self, item: own ClipboardItem)
+pub fn read_from_clipboard(self) -> ClipboardItem?
+pub fn write_primary_text(mut self, text: String)
+pub fn read_primary_text(self) -> String?
+pub fn set_global(mut self, key: String, value: String)
+pub fn get_global(self, key: String) -> String?
+pub fn new_entity<T>(mut self, value: own T, type_name: String = "Entity") -> Entity<T>
+pub fn notify(mut self, id: EntityId)
+pub fn quit(mut self)
+pub fn ui_div() -> Element
+pub fn ui_text(s: String) -> Element
+pub fn ui_styled_text(st: own StyledText) -> Element
+pub fn ui_img(src: own ImageSource, fit: ObjectFit = ObjectFit.Contain, grayscale: bool = false) -> Element
+pub fn ui_svg(key: String, bytes: own List<u8>, transform: Transformation = Transformation()) -> Element
+pub fn ui_canvas(ops: own List<CanvasDrawOp>) -> Element
+pub fn ui_surface(id: SurfaceId, generation: u64, opacity: f32 = 1.0f32) -> Element
+pub fn ui_uniform_list(id: String, item_count: usize, item_height: f32, scroll_offset_y: f32 = 0.0f32) -> Element
+pub fn ui_anchored(pos: Point, child: own Element) -> Element
+pub fn ui_deferred(priority: i32, child: own Element) -> Element
+
+## assets.calx
+pub struct ImageLimits
+pub enum ImageSource
+pub fn cache_key(self) -> String
+pub struct DecodedImage
+pub fn size(self) -> IntSize
+pub fn byte_size(self) -> u64
+pub fn decode_image_bytes(data: List<u8>, limits: ImageLimits = ImageLimits()) -> DecodedImage ! String
+pub fn expand_to_rgba(pixels: List<u8>, width: usize, height: usize, channels: usize) -> List<u8>
+pub struct ImageCache
+pub fn new(budget_bytes: u64 = 8u64 * 1024u64 * 1024u64) -> ImageCache
+pub fn get(self, key: String) -> DecodedImage?
+pub fn insert(mut self, key: String, img: own DecodedImage)
+pub fn drop_key(mut self, key: String) -> bool
+pub fn clear(mut self)
+pub fn len(self) -> usize
+
+## atlas.calx
+pub enum AtlasTextureKind: u32
+pub struct AtlasTextureId
+pub struct AtlasTile
+pub struct AtlasKey
+pub struct AtlasSkyline
+pub fn new(width: i32, height: i32) -> AtlasSkyline
+pub fn reset(mut self)
+pub fn allocate(mut self, w: i32, h: i32) -> IntBounds?
+pub fn utilization(self) -> f32
+pub struct AtlasPageBudget
+pub struct AtlasPage
+pub fn new(index: u32, kind: AtlasTextureKind, size: i32) -> AtlasPage
+pub fn upload(mut self, rect: IntBounds, src: List<u8>)
+pub fn clear_dirty_tiles(mut self)
+pub fn reset_in_place(mut self, frame_number: u64)
+pub struct SoftwareAtlas
+pub fn new(page_size: i32 = 1024) -> SoftwareAtlas
+pub fn begin_frame(mut self)
+pub fn get(self, key: AtlasKey) -> AtlasTile?
+pub fn touch(mut self, key: AtlasKey) -> AtlasTile?
+pub fn touch_texture(mut self, tex_id: AtlasTextureId)
+pub fn get_or_insert(mut self, key: AtlasKey, kind: AtlasTextureKind, size: IntSize, pixels: List<u8>) -> AtlasTile?
+pub fn total_bytes(self) -> usize
+pub fn enforce_budget(mut self)
+pub fn clear(mut self)
+pub fn tile_count(self) -> usize
+pub fn sample_mono(self, tex_index: u32, x: i32, y: i32) -> u8
+pub fn sample_poly(self, tex_index: u32, x: i32, y: i32) -> [u8; 4]
+pub struct ImageTileCache
+pub fn new(budget_bytes: u64 = 64u64 * 1024u64 * 1024u64) -> ImageTileCache
+pub fn get(mut self, key: u64) -> AtlasTile?
+pub fn put(mut self, key: u64, tile: AtlasTile, byte_size: u64)
+pub fn clear(mut self)
+pub fn len(self) -> usize
+
+## bitmap_font.calx
+pub fn rasterize_bitmap_glyph(cp: u32, width: i32, height: i32) -> List<u8>
+
+## color.calx
+pub struct Rgba
+pub struct Hsla
+pub struct Oklab
+pub fn transparent() -> Rgba
+pub fn black() -> Rgba
+pub fn white() -> Rgba
+pub fn new(r: f32, g: f32, b: f32, a: f32) -> Rgba
+pub fn from_rgb(hex: u32) -> Rgba
+pub fn from_rgba(hex: u32) -> Rgba
+pub fn with_alpha(self, alpha: f32) -> Rgba
+pub fn opacity(self, factor: f32) -> Rgba
+pub fn is_transparent(self) -> bool
+pub fn to_hsla(self) -> Hsla
+pub fn to_oklab(self) -> Oklab
+pub fn lerp_srgb(self, other: Rgba, t: f32) -> Rgba
+pub fn lerp_oklab(self, other: Rgba, t: f32) -> Rgba
+pub fn to_rgba8(self) -> [u8; 4]
+pub fn new(h: f32, s: f32, l: f32, a: f32) -> Hsla
+pub fn opacity(self, factor: f32) -> Hsla
+pub fn to_rgba(self) -> Rgba
+pub fn to_rgba(self) -> Rgba
+pub fn rgb(hex: u32) -> Rgba
+pub fn rgba(hex: u32) -> Rgba
+pub fn hsla(h: f32, s: f32, l: f32, a: f32) -> Hsla
+
+## element.calx
+pub enum ElementId
+pub fn name(s: String) -> ElementId
+pub fn indexed(s: String, index: usize) -> ElementId
+pub fn to_key(self) -> String
+pub enum ScrollStrategy: u8
+pub struct ScrollHandle
+pub fn new() -> ScrollHandle
+pub fn set_offset(mut self, next: Point)
+pub fn scroll_by(mut self, dx: f32, dy: f32)
+pub fn scroll_to_item(mut self, index: usize, strategy: ScrollStrategy = ScrollStrategy.Nearest)
+pub fn sync_metrics(mut self, viewport: Size, content: Size)
+pub struct UiCommand
+pub fn is_action(self, name: String) -> bool
+pub fn is_target(self, id: String) -> bool
+pub fn is_click(self) -> bool
+pub fn payload_usize(self) -> usize?
+pub fn payload_i32(self) -> i32?
+pub struct ActionBinding
+pub struct CanvasDrawOp
+pub const STATE_STYLE_HOVER: u8 = 0u8
+pub const STATE_STYLE_ACTIVE: u8 = 1u8
+pub const STATE_STYLE_FOCUS_VISIBLE: u8 = 2u8
+pub struct StateStyle
+pub struct ElementPropsExtra
+pub fn empty() -> ElementPropsExtra
+pub struct ElementProps
+pub fn empty() -> ElementProps
+pub enum ElementKind
+pub struct Element
+pub fn div() -> Element
+pub fn text(content: String) -> Element
+pub fn styled_text(st: own StyledText) -> Element
+pub fn img(source: own ImageSource, object_fit: ObjectFit = ObjectFit.Contain, grayscale: bool = false) -> Element
+pub fn svg(key: String, bytes: own List<u8>, transform: Transformation = Transformation()) -> Element
+pub fn canvas(ops: own List<CanvasDrawOp>) -> Element
+pub fn surface(surface_id: SurfaceId, generation: u64, opacity: f32 = 1.0f32) -> Element
+pub fn uniform_list(id: String, item_count: usize, item_height: f32, scroll_offset_y: f32 = 0.0f32) -> Element
+pub fn child(own self, c: own Element) -> Element
+pub fn text_child(own self, s: String) -> Element
+pub fn with_children(own self, list: own List<Element>) -> Element
+pub fn items(own self, list: own List<Element>) -> Element
+pub fn child_if(own self, cond: bool, c: own Element) -> Element
+pub fn child_some(own self, c_opt: own Element?) -> Element
+pub fn center(own self) -> Element
+pub fn block(own self) -> Element
+pub fn flex(own self) -> Element
+pub fn flex_col(own self) -> Element
+pub fn flex_row(own self) -> Element
+pub fn flex_wrap(own self) -> Element
+pub fn flex_1(own self) -> Element
+pub fn flex_grow(own self, v: f32 = 1.0f32) -> Element
+pub fn flex_shrink_0(own self) -> Element
+pub fn hidden(own self) -> Element
+pub fn invisible(own self) -> Element
+pub fn grid(own self) -> Element
+pub fn grid_cols(own self, spec: String) -> Element
+pub fn try_grid_cols(own self, spec: String) -> Element ! String
+pub fn grid_rows(own self, spec: String) -> Element
+pub fn try_grid_rows(own self, spec: String) -> Element ! String
+pub fn grid_cols_tracks(own self, tracks: own List<GridTrack>) -> Element
+pub fn col_span(own self, span: i32) -> Element
+pub fn items_start(own self) -> Element
+pub fn items_center(own self) -> Element
+pub fn items_end(own self) -> Element
+pub fn items_stretch(own self) -> Element
+pub fn justify_start(own self) -> Element
+pub fn justify_center(own self) -> Element
+pub fn justify_end(own self) -> Element
+pub fn justify_between(own self) -> Element
+pub fn absolute(own self) -> Element
+pub fn relative(own self) -> Element
+pub fn inset_0(own self) -> Element
+pub fn top(own self, l: Length) -> Element
+pub fn left(own self, l: Length) -> Element
+pub fn right(own self, l: Length) -> Element
+pub fn bottom(own self, l: Length) -> Element
+pub fn w(own self, l: Length) -> Element
+pub fn h(own self, l: Length) -> Element
+pub fn w_px(own self, px: f32) -> Element
+pub fn h_px(own self, px: f32) -> Element
+pub fn size_px(own self, px: f32) -> Element
+pub fn width(own self, px: f64) -> Element
+pub fn height(own self, px: f64) -> Element
+pub fn size(own self, px: f64) -> Element
+pub fn w_full(own self) -> Element
+pub fn h_full(own self) -> Element
+pub fn size_full(own self) -> Element
+pub fn min_w_0(own self) -> Element
+pub fn min_h_0(own self) -> Element
+pub fn min_w(own self, l: Length) -> Element
+pub fn min_h(own self, l: Length) -> Element
+pub fn max_w(own self, l: Length) -> Element
+pub fn max_h(own self, l: Length) -> Element
+pub fn gap(own self, l: Length) -> Element
+pub fn gap_px(own self, px: f32) -> Element
+pub fn gap_val(own self, px: f64) -> Element
+pub fn gap_1(own self) -> Element
+pub fn gap_2(own self) -> Element
+pub fn gap_3(own self) -> Element
+pub fn gap_4(own self) -> Element
+pub fn p(own self, l: Length) -> Element
+pub fn p_px(own self, px: f32) -> Element
+pub fn pad(own self, px: f64) -> Element
+pub fn pad_x(own self, px: f64) -> Element
+pub fn pad_y(own self, px: f64) -> Element
+pub fn p_1(own self) -> Element
+pub fn p_2(own self) -> Element
+pub fn p_3(own self) -> Element
+pub fn p_4(own self) -> Element
+pub fn px(own self, l: Length) -> Element
+pub fn py(own self, l: Length) -> Element
+pub fn px_px(own self, v: f32) -> Element
+pub fn py_px(own self, v: f32) -> Element
+pub fn m(own self, l: Length) -> Element
+pub fn bg(own self, color: Rgba) -> Element
+pub fn bg_fill(own self, bg: Background) -> Element
+pub fn opacity(own self, v: f32) -> Element
+pub fn alpha(own self, v: f64) -> Element
+pub fn border_1(own self) -> Element
+pub fn border_2(own self) -> Element
+pub fn border_width(own self, l: Length) -> Element
+pub fn border_color(own self, c: Rgba) -> Element
+pub fn border_dashed(own self) -> Element
+pub fn rounded(own self, l: Length) -> Element
+pub fn rounded_sm(own self) -> Element
+pub fn radius(own self, px: f64) -> Element
+pub fn rounded_md(own self) -> Element
+pub fn rounded_lg(own self) -> Element
+pub fn rounded_full(own self) -> Element
+pub fn shadow(own self, s: BoxShadow) -> Element
+pub fn overflow_hidden(own self) -> Element
+pub fn overflow_y_scroll(own self) -> Element
+pub fn overflow_x_scroll(own self) -> Element
+pub fn scrollbar_hidden(own self) -> Element
+pub fn cursor_pointer(own self) -> Element
+pub fn cursor_text(own self) -> Element
+pub fn text_color(own self, c: Rgba) -> Element
+pub fn text_size(own self, px: f32) -> Element
+pub fn font_size(own self, px: f64) -> Element
+pub fn text_xs(own self) -> Element
+pub fn text_sm(own self) -> Element
+pub fn text_base(own self) -> Element
+pub fn text_lg(own self) -> Element
+pub fn text_xl(own self) -> Element
+pub fn font_bold(own self) -> Element
+pub fn font_semibold(own self) -> Element
+pub fn font_italic(own self) -> Element
+pub fn text_center(own self) -> Element
+pub fn whitespace_nowrap(own self) -> Element
+pub fn truncate_text(own self) -> Element
+pub fn text_overflow(own self, mode: TextOverflow) -> Element
+pub fn line_clamp(own self, lines: i32) -> Element
+pub fn id(own self, name: String) -> Element
+pub fn id_indexed(own self, name: String, index: usize) -> Element
+pub fn test_id(own self, tid: String) -> Element
+pub fn role(own self, r: AccessibilityRole) -> Element
+pub fn aria_label(own self, label: String) -> Element
+pub fn aria_value(own self, val: String) -> Element
+pub fn aria_placeholder(own self, ph: String) -> Element
+pub fn aria_disabled(own self, disabled: bool = true) -> Element
+pub fn aria_checked(own self, checked: bool) -> Element
+pub fn aria_selected(own self, selected: bool) -> Element
+pub fn aria_expanded(own self, expanded: bool) -> Element
+pub fn aria_secure(own self, masked_len: i32 = 0) -> Element
+pub fn aria_numeric(own self, val: f64, min_v: f64? = none, max_v: f64? = none) -> Element
+pub fn key_context(own self, name: String) -> Element
+pub fn track_focus(own self, handle: FocusHandle) -> Element
+pub fn tab_index(own self, idx: i32) -> Element
+pub fn hover_style(own self, r: own StyleRefinement) -> Element
+pub fn active_style(own self, r: own StyleRefinement) -> Element
+pub fn focus_visible_style(own self, r: own StyleRefinement) -> Element
+pub fn on_click(own self, tag: String, payload: String = "") -> Element
+pub fn on_action(own self, action_name: String, command_tag: String, payload: String = "") -> Element
+pub fn with_scroll_offset(own self, offset: Point) -> Element
+pub fn deferred(own self, priority: i32 = 1) -> Element
+pub fn block_mouse(own self, flag: bool = true) -> Element
+pub fn on_mouse_down(own self, tag: String) -> Element
+pub fn on_mouse_move(own self, tag: String) -> Element
+pub fn on_scroll(own self, tag: String) -> Element
+pub fn anchored_at(own self, pos: Point) -> Element
+pub fn view_cache(own self, key: String, version: u64) -> Element
+pub fn caret_prefix(own self, prefix: String) -> Element
+pub fn aria_selection(own self, start: i32, end: i32, caret_prefix: String = "", caret_y: f32 = 0.0f32) -> Element
+pub fn compute_scrollbar_thumb(track_bounds: Bounds, viewport_h: f32, content_h: f32, scroll_y: f32, hovered: bool) -> Bounds?
+
+## entity.calx
+pub struct EntityId
+pub fn is_valid(self) -> bool
+pub struct Entity<T>
+pub fn entity_id(self) -> EntityId
+pub fn downgrade(self) -> WeakEntity<T>
+pub struct WeakEntity<T>
+pub fn entity_id(self) -> EntityId
+pub struct EntityLease<T>
+pub struct SubscriptionId
+pub struct ObserverEntry
+pub struct EventRecord
+pub struct EntityStore
+pub fn new() -> EntityStore
+pub fn insert<T>(mut self, value: own T, type_name: String = "Entity") -> Entity<T>
+pub fn is_alive(self, id: EntityId) -> bool
+pub fn version_of(self, id: EntityId) -> u64
+pub fn release(mut self, id: EntityId) -> bool
+pub fn read<T, R>(self, entity: Entity<T>, f: Fn(T) -> R) -> R
+pub fn lease<T>(mut self, entity: Entity<T>) -> EntityLease<T>
+pub fn return_lease<T>(mut self, lease: mut EntityLease<T>)
+pub fn update<T, R>(mut self, entity: Entity<T>, f: fn(mut T) -> R) -> R
+pub fn update_with<T>(mut self, entity: Entity<T>, f: Fn(T) -> T)
+pub fn notify(mut self, id: EntityId)
+pub fn observe(mut self, observed: EntityId, observer: EntityId) -> SubscriptionId
+pub fn unsubscribe(mut self, sid: SubscriptionId)
+pub fn emit(mut self, emitter: EntityId, event_type: String, payload: String = String())
+pub fn drain_events(mut self) -> List<EventRecord>
+pub fn take_dirty(mut self) -> List<EntityId>
+pub struct StateCellId
+pub struct StateTracker
+pub fn new() -> StateTracker
+pub fn register_cell(mut self, name: String) -> StateCellId
+pub fn begin_tracking(mut self)
+pub fn end_tracking(mut self) -> List<u64>
+pub fn record_read(mut self, cell: StateCellId)
+pub fn record_write(mut self, cell: StateCellId)
+pub fn version_of(self, cell: StateCellId) -> u64
+pub fn name_of(self, cell: StateCellId) -> String
+pub struct State<T: Equal>
+pub fn new(tracker: mut StateTracker, initial: own T, name: String = "State") -> State<T>
+pub fn get(self, tracker: mut StateTracker) -> T
+pub fn peek(self) -> T
+pub fn set(mut self, tracker: mut StateTracker, next: own T) -> bool
+
+## focus.calx
+pub struct FocusId
+pub struct FocusHandle
+pub fn new(id: u64) -> FocusHandle
+pub fn with_tab_stop(self, enabled: bool) -> FocusHandle
+pub fn with_tab_index(self, index: i32) -> FocusHandle
+pub fn is_focused(self, focus: WindowFocus) -> bool
+pub fn contains_focused(self, focus: WindowFocus, tree: DispatchTree) -> bool
+pub struct TabStopEntry
+pub struct TabStopMap
+pub fn new() -> TabStopMap
+pub fn clear(mut self)
+pub fn register(mut self, focus_id: FocusId, tab_index: i32)
+pub fn ordered_ids(self) -> List<FocusId>
+pub fn next_focus(self, current: FocusId?) -> FocusId?
+pub fn prev_focus(self, current: FocusId?) -> FocusId?
+pub struct WindowFocus
+pub fn new() -> WindowFocus
+pub fn focus(mut self, id: FocusId, keyboard: bool = false)
+pub fn blur(mut self)
+pub fn focus_next(mut self) -> FocusId?
+pub fn focus_prev(mut self) -> FocusId?
+
+## geometry.calx
+pub enum Axis: u8
+pub struct Point
+pub fn zero() -> Point
+pub fn new(x: f32, y: f32) -> Point
+pub fn scale(self, s: f32) -> Point
+pub fn distance_to(self, other: Point) -> f32
+pub struct Size
+pub fn zero() -> Size
+pub fn new(width: f32, height: f32) -> Size
+pub fn scale(self, s: f32) -> Size
+pub fn is_empty(self) -> bool
+pub struct Edges
+pub fn zero() -> Edges
+pub fn all(v: f32) -> Edges
+pub fn xy(horizontal: f32, vertical: f32) -> Edges
+pub fn scale(self, s: f32) -> Edges
+pub fn is_zero(self) -> bool
+pub fn horizontal(self) -> f32
+pub fn vertical(self) -> f32
+pub struct Corners
+pub fn zero() -> Corners
+pub fn all(v: f32) -> Corners
+pub fn scale(self, s: f32) -> Corners
+pub fn max_radius(self) -> f32
+pub struct Bounds
+pub fn zero() -> Bounds
+pub fn new(x: f32, y: f32, width: f32, height: f32) -> Bounds
+pub fn from_origin_size(origin: Point, size: Size) -> Bounds
+pub fn from_corners(top_left: Point, bottom_right: Point) -> Bounds
+pub fn left(self) -> f32
+pub fn top(self) -> f32
+pub fn right(self) -> f32
+pub fn bottom(self) -> f32
+pub fn width(self) -> f32
+pub fn height(self) -> f32
+pub fn center(self) -> Point
+pub fn is_empty(self) -> bool
+pub fn contains(self, p: Point) -> bool
+pub fn intersect(self, other: Bounds) -> Bounds
+pub fn intersects(self, other: Bounds) -> bool
+pub fn union_with(self, other: Bounds) -> Bounds
+pub fn offset(self, delta: Point) -> Bounds
+pub fn inset(self, e: Edges) -> Bounds
+pub fn expand(self, amount: f32) -> Bounds
+pub fn scale(self, s: f32) -> Bounds
+pub struct IntSize
+pub fn zero() -> IntSize
+pub fn new(width: i32, height: i32) -> IntSize
+pub fn is_empty(self) -> bool
+pub struct IntBounds
+pub fn new(x: i32, y: i32, width: i32, height: i32) -> IntBounds
+pub fn size(self) -> IntSize
+pub fn right(self) -> i32
+pub fn bottom(self) -> i32
+pub fn is_empty(self) -> bool
+pub fn min_f32(a: f32, b: f32) -> f32
+pub fn max_f32(a: f32, b: f32) -> f32
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32
+pub fn min_i32(a: i32, b: i32) -> i32
+pub fn max_i32(a: i32, b: i32) -> i32
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32
+
+## gpx.calx
+pub const GPX_VERSION: str = "0.1.0"
+pub const GPX_BASELINE_COMMIT: str = "30881097d08623ce5951654b5939bf374140d33f"
+pub fn version_summary() -> String
+
+## grid.calx
+pub enum Length
+pub fn auto() -> Length
+pub fn zero() -> Length
+pub fn full() -> Length
+pub fn px(v: f32) -> Length
+pub fn rems(v: f32) -> Length
+pub fn fraction(v: f32) -> Length
+pub fn is_auto(self) -> bool
+pub fn is_fraction(self) -> bool
+pub fn resolve(self, rem_size: f32, percent_base: f32?) -> f32?
+pub fn resolve_absolute(self, rem_size: f32, percent_base: f32) -> f32
+pub fn negated(self) -> Length
+pub enum GridBreadth
+pub fn fixed(length: Length) -> GridBreadth
+pub fn fr(factor: f32) -> GridBreadth
+pub fn is_fr(self) -> bool
+pub fn format(self) -> String
+pub struct GridTrack
+pub fn auto() -> GridTrack
+pub fn min_content() -> GridTrack
+pub fn max_content() -> GridTrack
+pub fn px(px: f32) -> GridTrack
+pub fn fixed(length: Length) -> GridTrack
+pub fn fr(factor: f32) -> GridTrack
+pub fn minmax(min: GridBreadth, max: GridBreadth) -> GridTrack
+pub struct GridPlacement
+pub fn auto() -> GridPlacement
+pub fn line(line: i32) -> GridPlacement
+pub fn spanned(span: i32) -> GridPlacement
+pub fn line_span(start: i32, span: i32) -> GridPlacement
+pub fn parse_grid_template(text: String) -> List<GridTrack> ! String
+
+## input.calx
+pub enum MouseButton: i32
+pub enum TouchPhase: i32
+pub enum DispatchPhase: u8
+pub struct MouseDownEvent
+pub struct MouseUpEvent
+pub struct MouseMoveEvent
+pub struct MouseExitEvent
+pub struct ClickEvent
+pub struct ScrollWheelEvent
+pub struct KeyDownEvent
+pub struct KeyUpEvent
+pub struct ModifiersChangedEvent
+pub enum FileDropEvent
+pub struct PressureEvent
+pub struct MagnifyEvent
+pub enum PlatformInput
+pub enum HitboxBehavior: u8
+pub struct HitboxId
+pub struct Hitbox
+pub fn contains(self, p: Point) -> bool
+pub struct DispatchNodeId
+pub struct DispatchNode
+pub struct DispatchTree
+pub fn new() -> DispatchTree
+pub fn clear(mut self)
+pub fn push_node(mut self, key_context: own KeyContext?, focus_id: u64?) -> DispatchNodeId
+pub fn insert_node_with_parent(mut self, parent: DispatchNodeId?, key_context: own KeyContext?, focus_id: u64?, action_names: own List<String>) -> DispatchNodeId
+pub fn pop_node(mut self)
+pub fn current_node(self) -> DispatchNodeId?
+pub fn register_action(mut self, action_name: String)
+pub fn dispatch_path(self, target: DispatchNodeId) -> List<DispatchNodeId>
+pub fn context_stack(self, target: DispatchNodeId) -> List<KeyContext>
+pub fn node_for_focus(self, focus_id: u64) -> DispatchNodeId?
+pub fn is_descendant_focus(self, ancestor_focus: u64, focused: u64) -> bool
+pub struct InputRecordEntry
+pub struct InputRecording
+pub fn new() -> InputRecording
+pub fn record(mut self, timestamp_ns: i64, event: own PlatformInput)
+pub fn len(self) -> usize
+
+## keymap.calx
+pub struct Modifiers
+pub fn empty() -> Modifiers
+pub fn from_bits(bits: u32) -> Modifiers
+pub fn to_bits(self) -> u32
+pub fn is_empty(self) -> bool
+pub struct Keystroke
+pub fn new(key: String, modifiers: Modifiers = Modifiers()) -> Keystroke
+pub fn matches_binding(self, binding: Keystroke) -> bool
+pub fn format(self) -> String
+pub fn parse_keystroke(spec: String, is_macos: bool = true) -> Keystroke ! String
+pub fn parse_keystrokes(spec: String, is_macos: bool = true) -> List<Keystroke> ! String
+pub struct KeyContext
+pub fn empty() -> KeyContext
+pub fn from_name(name: String) -> KeyContext
+pub fn add(mut self, identifier: String)
+pub fn set(mut self, key: String, value: String)
+pub fn contains(self, key: String) -> bool
+pub fn value_of(self, key: String) -> String?
+pub fn eval_key_context(expr: String, stack: List<KeyContext>) -> bool
+pub struct KeyBinding
+pub fn new(keys: String, action_name: String, context: String? = none, is_macos: bool = true) -> KeyBinding ! String
+pub fn unbind(keys: String, action_name: String, context: String? = none, is_macos: bool = true) -> KeyBinding ! String
+pub enum KeyMatchResult
+pub struct Keymap
+pub fn new() -> Keymap
+pub fn add_binding(mut self, binding: own KeyBinding)
+pub fn clear(mut self)
+pub fn match_keystrokes(self, pending: List<Keystroke>, context_stack: List<KeyContext>) -> KeyMatchResult
+pub fn load_json(mut self, json_text: String, is_macos: bool = true) ! String
+
+## layout.calx
+pub struct LayoutId
+pub enum AvailableSpace
+pub fn definite_or_none(self) -> f32?
+pub struct LayoutNode
+pub struct LayoutEngine
+pub fn new(rem_size: f32 = 16.0f32) -> LayoutEngine
+pub fn clear(mut self)
+pub fn record_reused_subtree(mut self)
+pub fn append_child(mut self, parent: LayoutId, child: LayoutId)
+pub fn new_node(mut self, style: own Style, children: own List<LayoutId>) -> LayoutId
+pub fn new_empty_node(mut self, style: own Style) -> LayoutId
+pub fn set_children(mut self, parent: LayoutId, children: own List<LayoutId>)
+pub fn new_leaf(mut self, style: own Style, measured: Size) -> LayoutId
+pub fn layout_bounds(self, id: LayoutId) -> Bounds
+pub fn content_size(self, id: LayoutId) -> Size
+pub fn compute_layout(mut self, root: LayoutId, available_w: AvailableSpace, available_h: AvailableSpace)
+
+## linebreak.calx
+pub const BREAK_NONE: u8 = 0u8
+pub const BREAK_ALLOWED: u8 = 1u8
+pub const BREAK_MANDATORY: u8 = 2u8
+pub fn class_of(cp: u32) -> LineBreakClass
+pub fn opportunities_codepoints(cps: List<u32>) -> List<u8>
+pub fn opportunities_utf8(text: String) -> List<u8>
+
+## linebreak_data.calx
+pub const UNICODE_VERSION: str = "17.0.0"
+pub const QU_PI: u8 = 44u8
+pub const QU_PF: u8 = 45u8
+pub const EAST_ASIAN_BIT: u8 = 0x40u8
+pub const PICTOGRAPHIC_BIT: u8 = 0x80u8
+pub const DENSE_END: u32 = 0x20000u32
+pub const BLOCK_SHIFT: u32 = 5u32
+pub const BLOCK_MASK: u32 = 31u32
+pub enum LineBreakClass: u8
+pub fn sparse_value(cp: u32) -> u8
+pub const LB_INDEX: [u16; 4096] = [
+pub const LB_BLOCKS: [u8; 10355] = [
+
+## path_builder.calx
+pub enum LineCap: u8
+pub enum LineJoin: u8
+pub struct StrokeOptions
+pub struct PathVertex
+pub fn solid(p: Point) -> PathVertex
+pub fn curve(p: Point, s: f32, t: f32) -> PathVertex
+pub struct BuiltPath
+pub fn scale(self, factor: f32) -> BuiltPath
+pub fn triangle_count(self) -> usize
+pub struct PathBuilder
+pub fn new(start: Point) -> PathBuilder
+pub fn move_to(mut self, to: Point)
+pub fn line_to(mut self, to: Point)
+pub fn curve_to(mut self, to: Point, ctrl: Point)
+pub fn cubic_to(mut self, to: Point, ctrl1: Point, ctrl2: Point)
+pub fn close(mut self)
+pub fn build(self) -> BuiltPath
+pub fn stroke(points: List<Point>, options: StrokeOptions) -> BuiltPath
+
+## platform.calx
+pub enum WindowAppearance: i32
+pub enum WindowKind: i32
+pub enum WindowBackgroundAppearance: i32
+pub enum PowerMode: i32
+pub enum ThermalState: i32
+pub enum DesktopRendererRequest: u8
+pub struct RendererInfo
+pub fn software() -> RendererInfo
+pub struct ScrollbarSettings
+pub struct DisplayInfo
+pub struct WindowOptions
+pub fn default_options(title: String = "GPUI.Calx") -> WindowOptions
+pub struct ClipboardEntry
+pub struct ClipboardItem
+pub fn from_string(text: String) -> ClipboardItem
+pub fn from_string_with_metadata(text: String, metadata: String) -> ClipboardItem
+pub enum PromptLevel: i32
+pub enum PromptButtonKind: i32
+pub struct PromptButton
+pub struct PromptOptions
+pub struct PathPromptOptions
+pub enum SystemWindowTabAction: i32
+pub struct SystemWindowTab
+pub struct SystemWindowTabs
+pub fn new() -> SystemWindowTabs
+pub fn register(mut self, window_id: u64, title: String, tabbing_id: String = "")
+pub fn unregister(mut self, window_id: u64)
+pub fn update_title(mut self, window_id: u64, title: String)
+pub fn tabs_in_group(self, window_id: u64) -> List<SystemWindowTab>
+pub struct ScheduledTimer
+pub struct TimerQueue
+pub fn new() -> TimerQueue
+pub fn schedule_after(mut self, delay_ns: i64, tag: String = "") -> u64
+pub fn cancel(mut self, id: u64)
+pub fn advance_to(mut self, target_ns: i64) -> List<ScheduledTimer>
+pub fn pending_count(self) -> usize
+pub struct DeferredTask
+pub struct BackgroundExecutor
+pub fn new() -> BackgroundExecutor
+pub fn spawn_deferred(mut self, tag: String, payload: String = "") -> u64
+pub fn schedule_after(mut self, delay_ns: i64, tag: String, payload: String = "") -> u64
+pub fn cancel(mut self, id: u64)
+pub fn advance_clock(mut self, delta_ns: i64) -> List<DeferredTask>
+pub fn run_until_parked(mut self) -> List<DeferredTask>
+pub fn pending_count(self) -> usize
+
+## scene.calx
+pub struct SurfaceId
+pub struct Quad
+pub struct Shadow
+pub struct InsetShadow
+pub struct Underline
+pub struct MonochromeSprite
+pub struct PolychromeSprite
+pub struct SurfaceSprite
+pub struct PathPrimitive
+pub enum PrimitiveKind: i32
+pub struct PrimitiveBatch
+pub struct Scene
+pub fn new() -> Scene
+pub fn clear(mut self)
+pub fn insert_quad(mut self, q_in: Quad) -> usize
+pub fn insert_shadow(mut self, s_in: Shadow) -> usize
+pub fn insert_inset_shadow(mut self, s_in: InsetShadow) -> usize
+pub fn insert_underline(mut self, u_in: Underline) -> usize
+pub fn insert_mono_sprite(mut self, sp_in: MonochromeSprite) -> usize
+pub fn insert_poly_sprite(mut self, sp_in: PolychromeSprite) -> usize
+pub fn insert_surface(mut self, sp_in: SurfaceSprite) -> usize
+pub fn insert_path(mut self, path: BuiltPath, content_mask: Bounds, background: Background) -> usize
+pub fn primitive_count(self) -> usize
+pub fn patch_quad_background(mut self, idx: usize, bg: Background) -> bool
+pub fn patch_quad_bounds(mut self, idx: usize, bounds: Bounds) -> bool
+pub struct SceneDiff
+pub fn compare_scenes(a: Scene, b: Scene) -> SceneDiff
+
+## software_raster.calx
+pub struct SoftwarePixels
+pub fn new(width: i32, height: i32, clear: Rgba) -> SoftwarePixels
+pub fn get_pixel(self, x: i32, y: i32) -> [u8; 4]
+pub fn blend_pixel(mut self, x: i32, y: i32, src: Rgba)
+pub fn encode_png(self) -> List<u8>
+pub fn diff_pixel_count(self, other: SoftwarePixels, channel_tolerance: i32 = 2) -> usize
+pub fn rasterize_surface_sprite(target: mut SoftwarePixels, s: SurfaceSprite, surface_pixels: SoftwarePixels)
+pub fn rasterize_scene_with_surfaces(scene: Scene, atlas: SoftwareAtlas, surfaces: Map<u64, SoftwarePixels>, width: i32, height: i32) -> SoftwarePixels
+pub fn rasterize_scene(scene: Scene, atlas: SoftwareAtlas, width: i32, height: i32) -> SoftwarePixels
+
+## style.calx
+pub enum DisplayMode: u8
+pub enum Visibility: u8
+pub enum Overflow: u8
+pub enum Position: u8
+pub enum FlexDirection: u8
+pub enum FlexWrap: u8
+pub enum AlignItems: u8
+pub enum JustifyContent: u8
+pub enum BorderStyle: u32
+pub enum BackgroundKind: u32
+pub enum ColorSpace: u8
+pub enum ObjectFit: u8
+pub enum CursorStyle: i32
+pub struct LinearColorStop
+pub struct Background
+pub fn solid(c: Rgba) -> Background
+pub fn linear_gradient(angle: f32, from: LinearColorStop, to: LinearColorStop) -> Background
+pub fn linear_gradient_colors(angle: f32, from: Rgba, to: Rgba) -> Background
+pub fn pattern_slash(color: Rgba, width: f32, interval: f32) -> Background
+pub fn checkerboard(color: Rgba, size: f32) -> Background
+pub fn with_color_space(self, space: ColorSpace) -> Background
+pub fn is_gradient(self) -> bool
+pub fn is_pattern(self) -> bool
+pub fn is_transparent(self) -> bool
+pub struct BoxShadow
+pub fn as_inset(self) -> BoxShadow
+pub struct Style
+pub fn default_style() -> Style
+pub fn is_display_none(self) -> bool
+pub fn resolved_padding(self, rem_size: f32, percent_base: f32) -> Edges
+pub fn resolved_margin(self, rem_size: f32, percent_base: f32) -> Edges
+pub fn resolved_border_widths(self, rem_size: f32) -> Edges
+pub fn resolved_corner_radii(self, size: Size, rem_size: f32) -> Corners
+pub fn overflow_mask(self, bounds: Bounds, rem_size: f32) -> Bounds?
+pub fn apply_refinement(mut self, r: StyleRefinement)
+pub struct StyleRefinement
+pub fn empty() -> StyleRefinement
+pub fn to_style(self) -> Style
+pub fn merge_from(mut self, other: StyleRefinement)
+pub enum ThemeMode: u8
+pub struct Theme
+pub fn dark() -> Theme
+pub fn light() -> Theme
+pub struct StyleProvenanceEntry
+
+## surface.calx
+pub enum SurfaceStatus: u8
+pub struct SurfaceFrame
+pub fn new(width: i32, height: i32, generation: u64) -> SurfaceFrame
+pub struct SurfaceSource
+pub fn new(id_value: u64) -> SurfaceSource
+pub fn submit_rgba(mut self, width: i32, height: i32, pixels: own List<u8>) -> u64
+pub fn dispose(mut self)
+pub struct SurfaceHost
+pub fn new() -> SurfaceHost
+pub fn upload(mut self, id: SurfaceId, frame: own SurfaceFrame)
+pub fn remove(mut self, id: SurfaceId)
+pub fn contains(self, id: SurfaceId) -> bool
+pub fn surface_count(self) -> usize
+
+## svg_raster.calx
+pub fn rasterize_svg_rgba(bytes: List<u8>, width: i32, height: i32, tint: Rgba, xform: Transformation = Transformation()) -> List<u8>
+
+## text_style.calx
+pub enum FontStyle: u8
+pub enum TextAlign: u8
+pub enum WhiteSpace: u8
+pub enum TextOverflow: u8
+pub struct Font
+pub fn default_ui() -> Font
+pub fn named(family: String) -> Font
+pub fn with_weight(self, weight: f32) -> Font
+pub fn with_style(self, style: FontStyle) -> Font
+pub struct UnderlineStyle
+pub struct StrikethroughStyle
+pub struct HighlightStyle
+pub fn empty() -> HighlightStyle
+pub struct TextStyle
+pub fn default_style() -> TextStyle
+pub fn font(self) -> Font
+pub fn font_size_px(self, rem_size: f32) -> f32
+pub fn line_height_px(self, rem_size: f32) -> f32
+pub fn refine(self, r: TextStyleRefinement) -> TextStyle
+pub struct TextStyleRefinement
+pub fn empty() -> TextStyleRefinement
+pub fn is_empty(self) -> bool
+pub fn merge_from(mut self, other: TextStyleRefinement)
+pub struct TextRun
+pub struct HighlightRange
+pub struct StyledText
+pub fn new(text: String) -> StyledText
+pub fn with_highlight(own self, start: usize, end: usize, style: HighlightStyle) -> StyledText
+
+## text_system.calx
+pub struct FontId
+pub struct GlyphId
+pub struct FontMetrics
+pub fn ascent_px(self, font_size: f32) -> f32
+pub fn descent_px(self, font_size: f32) -> f32
+pub fn line_height_px(self, font_size: f32) -> f32
+pub struct ShapedGlyph
+pub struct ShapedRun
+pub struct ShapedLine
+pub fn line_height(self) -> f32
+pub fn x_for_index(self, byte_index: usize) -> f32
+pub fn closest_index_for_x(self, x: f32) -> usize
+pub struct WrappedLine
+pub fn size(self, line_height: f32) -> Size
+pub struct GlyphRasterParams
+pub interface TextSystem
+pub fn shape_line_simple(text: String, font_size: f32, font_id: FontId, metrics: FontMetrics) -> ShapedLine
+pub fn wrap_text<TS: TextSystem>(
+pub fn truncate_line<TS: TextSystem>(
+
+## transformation.calx
+pub struct TransformationMatrix
+pub fn identity() -> TransformationMatrix
+pub fn translation(x: f32, y: f32) -> TransformationMatrix
+pub fn scaling(sx: f32, sy: f32) -> TransformationMatrix
+pub fn rotation(radians: f32) -> TransformationMatrix
+pub fn then(self, next: TransformationMatrix) -> TransformationMatrix
+pub fn apply(self, p: Point) -> Point
+pub fn inverse(self) -> TransformationMatrix?
+pub fn unit_square_pixel_bounds(self) -> (i32, i32, IntSize)
+pub struct Transformation
+pub fn identity() -> Transformation
+pub fn scaled(factor: f32) -> Transformation
+pub fn scaled_xy(scale: Size) -> Transformation
+pub fn translated(offset: Point) -> Transformation
+pub fn rotated(radians: f32) -> Transformation
+pub fn faded(alpha: f32) -> Transformation
+pub fn to_matrix(self, center: Point, scale_factor: f32) -> TransformationMatrix
+
+## ui.calx
+pub fn div() -> Element
+pub fn row() -> Element
+pub fn col() -> Element
+pub fn vstack(children: own List<Element>) -> Element
+pub fn hstack(children: own List<Element>) -> Element
+pub fn stack() -> Element
+pub fn grid(cols: String) -> Element
+pub fn text(content: String) -> Element
+pub fn heading(content: String) -> Element
+pub fn label(content: String) -> Element
+pub fn spacer() -> Element
+pub fn px(v: f64) -> Length
+pub fn pct(v: f64) -> Length
+pub fn fr(v: f64) -> GridTrack
+pub fn swatch(color: Rgba, size_px: f64 = 16.0) -> Element
+
+## view.calx
+pub struct PendingKeyBinding
+pub struct PendingSurfaceUpload
+pub struct ViewCx
+pub fn new(dark: bool = true) -> ViewCx
+pub fn with_theme(theme: own Theme, dark: bool = true) -> ViewCx
+pub fn bind_key(mut self, spec: String, action: String, context: String = "")
+pub fn register_surface(mut self, source: SurfaceSource)
+pub fn register_surface_pixels(mut self, surface_id: u64, generation: u64, width: i32, height: i32, pixels: List<u8>)
+pub fn take_pending_key_bindings(mut self) -> List<PendingKeyBinding>
+pub fn take_pending_surfaces(mut self) -> List<PendingSurfaceUpload>
+pub fn new_entity<T>(mut self, value: own T, type_name: String = "Entity") -> Entity<T>
+pub fn read_entity<T, R>(self, entity: Entity<T>, f: Fn(T) -> R) -> R
+pub fn update_entity<T>(mut self, entity: Entity<T>, f: Fn(T) -> T)
+pub fn notify_entity(mut self, id: EntityId)
+pub fn has_dirty_tracked_reads(self) -> bool
+pub fn clear_dirty_after_render(mut self)
+pub fn state<T: Equal>(mut self, initial: own T, debug_name: String = "State") -> State<T>
+pub fn read<T: Equal>(mut self, cell: State<T>) -> T
+pub fn write<T: Equal>(mut self, cell: mut State<T>, value: own T) -> bool
+pub fn notify(mut self)
+pub fn set_dark(mut self, dark: bool)
+pub fn toggle_dark(mut self)
+pub fn is_dark(self) -> bool
+pub fn set_accent(mut self, accent: Rgba)
+pub interface View
+pub interface TypedView<M>
+pub struct TypedViewAdapter<M, V: TypedView<M>>
+
+## window.calx
+pub struct WindowId
+pub struct FrameProfile
+pub struct InteractiveRecord
+pub struct ViewCacheEntry
+pub struct Window
+pub fn new(id: u64, options: WindowOptions) -> Window
+pub fn new_focus_handle(mut self, tab_stop: bool = false) -> FocusHandle
+pub fn focus_handle(mut self, handle: FocusHandle, keyboard: bool = false)
+pub fn blur(mut self)
+pub fn resize(mut self, width: f32, height: f32, scale: f32 = 1.0f32)
+pub fn register_surface_pixels(mut self, surface_id: u64, width: i32, height: i32, rgba: List<u8>)
+pub fn register_surface_source(mut self, source: SurfaceSource)
+pub fn minimum_frame_interval_ns(self, power: PowerMode, thermal: ThermalState) -> i64
+pub fn should_throttle(mut self, now_ns: i64, power: PowerMode, thermal: ThermalState) -> bool
+pub fn draw<TS: TextSystem>(mut self, root: Element, text_system: mut TS, now_ns: i64 = 0i64)
+pub fn dispatch_input(mut self, input: PlatformInput, keymap: Keymap) -> List<UiCommand>
+pub fn dispatch_ax_action(mut self, node_id: String, action: AccessibilityAction) -> List<UiCommand>
+pub fn capture_software_frame(self) -> SoftwarePixels

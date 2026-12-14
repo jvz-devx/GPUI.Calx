@@ -1,0 +1,11 @@
+[package]
+name = "gpx_app_template"
+version = "0.1.0"
+description = "Starter GPUI.Calx desktop application"
+
+[dependencies]
+gpx = { path = "../../packages/gpx" }
+gpx_desktop = { path = "../../packages/gpx_desktop" }
+gpx_kit = { path = "../../packages/gpx_kit" }
+gpx_platform_headless = { path = "../../packages/gpx_platform_headless" }
+gpx_testing = { path = "../../packages/gpx_testing" }

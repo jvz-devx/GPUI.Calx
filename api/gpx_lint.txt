@@ -1,0 +1,6 @@
+# Public API snapshot for gpx_lint
+
+## gpx_lint.calx
+pub enum LintSeverity: u8
+pub struct LintDiagnostic
+pub fn lint_source(file_path: String, source: String) -> List<LintDiagnostic>

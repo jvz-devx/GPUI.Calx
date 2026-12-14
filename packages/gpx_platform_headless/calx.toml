@@ -1,0 +1,9 @@
+[package]
+name = "gpx_platform_headless"
+version = "0.1.0"
+description = "Headless platform and virtual-clock TestAppContext for GPUI.Calx"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }

@@ -1,0 +1,44 @@
+/// External consumer smoke test importing all 13 GPUI.Calx packages.
+import gpx.accessibility.{AccessibilityRole}
+import gpx.element.{Element}
+import gpx_components.text_edit_model.{TextEditModel}
+import gpx_desktop.{detect_desktop_config}
+import gpx_devtools.{capture_inspector_snapshot}
+import gpx_kit.{KitTheme, kit_button, kit_root}
+import gpx_lint.{lint_source}
+import gpx_platform_headless.{TestAppContext}
+import gpx_platform_linux.{key_name_from_xkb_keysym}
+import gpx_platform_mac.{native_abi_version}
+import gpx_platform_web.{aria_role_name}
+import gpx_platform_windows.{key_name_from_win32_vk}
+import gpx_renderer_wgpu.{WgpuBackendChoice, WgpuRenderer}
+import gpx_testing.{UiSession}
+
+fn main() ! String {
+    let theme = KitTheme.dark()
+    var ui = UiSession.open_headless(360.0f32, 220.0f32, "Consumer Smoke")
+    ui.render(kit_root(Element.div().id("root").size_full().p_3().child(kit_button("ok", "Verify", theme)), List<Element>(), theme))
+    try ui.expect_visible(UiSession.by_role(AccessibilityRole.Button, some(String("Verify"))))
+    let snap = capture_inspector_snapshot(ui.cx.app.windows[0])
+    assert(snap.nodes.len() > 0)
+
+    let model = TextEditModel.new("smoke")
+    assert(model.text == "smoke")
+    _ = detect_desktop_config()
+    _ = WgpuRenderer.new(WgpuBackendChoice.Auto)
+    assert(key_name_from_xkb_keysym(0xFF0Du32) == "enter")
+    assert(key_name_from_win32_vk(0x0Du32) == "enter")
+    assert(aria_role_name(AccessibilityRole.Button) == "button")
+    assert(lint_source("ok.calx", "pub fn ok() \{\}\n").len() == 0)
+
+    var cx = TestAppContext.new(100.0f32, 100.0f32)
+    _ = cx.open_window("Direct")
+    cx.draw(Element.div().size_full())
+    assert(native_abi_version() == 2)
+    println("consumer smoke test passed across all 13 packages")
+}
+
+@test
+fn test_consumer_smoke() ! String {
+    try main()
+}

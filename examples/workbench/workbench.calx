@@ -1,0 +1,151 @@
+/// Workbench example (ports examples/Workbench): 100,000 generated orders filtered via live keyboard input + virtualized DataGrid + SurfaceSource.
+import gpx.accessibility.{AccessibilityRole}
+import gpx.element.{Element, UiCommand}
+import gpx.surface.{SurfaceSource}
+import gpx.ui.{label, vstack}
+import gpx.view.{View, ViewCx}
+import gpx_components.{VirtualGridState, handle_text_input_command}
+import gpx_components.text_edit_model.{TextEditModel}
+import gpx_desktop.{DesktopApp}
+import gpx_kit.{Kit}
+import gpx_testing.{Loc, UiSession}
+
+pub struct OrderRow {
+    pub id: i32
+    pub customer: String
+    pub status: String
+    pub total_cents: i32
+}
+
+pub struct WorkbenchState {
+    pub orders: List<OrderRow>
+    pub filtered_indices: List<usize>
+    pub filter_input: TextEditModel
+    pub grid: VirtualGridState
+    pub surface: SurfaceSource
+}
+
+impl WorkbenchState {
+    pub fn generate(count: usize = 100_000usize) -> WorkbenchState {
+        var orders = List<OrderRow>()
+        orders.reserve(count)
+        let prefixes = ["Studio", "North", "Harbor", "Timber", "Apex", "Craft"]
+        let statuses = ["Open", "Packed", "Shipped", "Delivered"]
+        var filtered = List<usize>()
+        filtered.reserve(count)
+        for i in 0usize..count {
+            let p = prefixes[i % prefixes.len()]
+            let s = statuses[i % statuses.len()]
+            let num = (i / prefixes.len()) % 100
+            orders.push(OrderRow {
+                id: i32.wrap(i + 1),
+                customer: "{p} {num}",
+                status: String(s),
+                total_cents: i32.wrap(((i * 37) % 50000) + 500),
+            })
+            filtered.push(i)
+        }
+        var surface = SurfaceSource.new(1u64)
+        var px = List<u8>()
+        for _k in 0usize..(32usize * 32usize) {
+            px.push(40u8)
+            px.push(180u8)
+            px.push(255u8)
+            px.push(255u8)
+        }
+        _ = surface.submit_rgba(32, 32, px)
+        return WorkbenchState {
+            orders,
+            filtered_indices: filtered,
+            filter_input: TextEditModel.new("", "Filter orders (e.g. studio 42)..."),
+            grid: VirtualGridState.new(count, 4usize, 28.0f32),
+            surface,
+        }
+    }
+
+    pub fn apply_filter(mut self) {
+        let q = self.filter_input.text.trim().to_lower_root()
+        self.filtered_indices.clear()
+        if q.len() == 0 {
+            for i in 0usize..self.orders.len() {
+                self.filtered_indices.push(i)
+            }
+        } else {
+            for i in 0usize..self.orders.len() {
+                if self.orders[i].customer.to_lower_root().contains(q) or self.orders[i].status.to_lower_root().contains(q) {
+                    self.filtered_indices.push(i)
+                }
+            }
+        }
+        self.grid.row_count = self.filtered_indices.len()
+        self.grid.scroll_y = 0.0f32
+    }
+
+    pub fn edit_filtered_customer(mut self, filtered_row: usize, next_name: String) {
+        if filtered_row < self.filtered_indices.len() {
+            let real_idx = self.filtered_indices[filtered_row]
+            self.orders[real_idx].customer = next_name.copy()
+        }
+    }
+}
+
+impl View for WorkbenchState {
+    fn render(self, cx: mut ViewCx) -> Element {
+        let k = Kit.from_cx(cx)
+        cx.register_surface(self.surface)
+        let (start, end) = self.grid.visible_row_range()
+        var visible = List<List<String>>()
+        for idx in start..end {
+            if idx < self.filtered_indices.len() {
+                let row = self.orders[self.filtered_indices[idx]].copy()
+                visible.push(["#{row.id}", row.customer, row.status, "{row.total_cents}"])
+            }
+        }
+        return k.root(
+            vstack([
+                k.text_field("order-filter", self.filter_input).label("Filter orders").el(),
+                label("{self.filtered_indices.len()} matches").id("match-count"),
+                k.data_grid("orders-grid", self.grid).headers(["ID", "Customer", "Status", "Cents"]).rows(visible).el(),
+                Element.surface(self.surface.id, self.surface.generation).width(128.0).height(64.0),
+            ]).id("workbench").size_full().gap_2().p_3()
+        )
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if handle_text_input_command(mut self.filter_input, "order-filter", cmd) {
+            self.apply_filter()
+            cx.notify()
+            return
+        }
+        if (cmd.is_action("orders-grid::scroll") or cmd.is_action("scroll")) and cmd.is_target("orders-grid") {
+            let next_y = self.grid.scroll_y - cmd.delta.y
+            let max_y = f32.nearest(self.grid.row_count) * self.grid.row_height
+            self.grid.scroll_y = if next_y < 0.0f32 { 0.0f32 } else if next_y > max_y { max_y } else { next_y }
+            cx.notify()
+        }
+    }
+}
+
+fn main() {
+    let wb = WorkbenchState.generate(100_000usize)
+    let res = DesktopApp.run(wb, "GPUI.Calx Workbench", 960.0, 640.0)
+    println("Workbench ran on {res.backend}: 100,000 orders, frames={res.frames_drawn}, visible_primitives={res.primitives}")
+}
+
+@test
+fn test_workbench_100k_filter_and_edit() ! String {
+    var app = UiSession.mount(WorkbenchState.generate(100_000usize), 960.0, 640.0, "Workbench")
+    assert(app.view.orders.len() == 100_000usize)
+    // Filter via real UI pointer focus + keyboard typing!
+    try app.fill(Loc.text_input("Filter orders"), "studio 42")
+    assert(app.view.filtered_indices.len() == 167usize)
+    try app.expect_visible(Loc.role(AccessibilityRole.Table))
+    assert(app.ui.cx.app.windows[0].scene.surfaces.len() == 1)
+    // Verify the registered blue SurfaceSource (40, 180, 255) actually rasterized into the framebuffer!
+    let surf_bounds = app.ui.cx.app.windows[0].scene.surfaces[0].bounds
+    let fb = app.ui.cx.app.windows[0].capture_software_frame()
+    let sx = i32.round(surf_bounds.left() + surf_bounds.width() * 0.5f32)
+    let sy = i32.round(surf_bounds.top() + surf_bounds.height() * 0.5f32)
+    let spx = fb.get_pixel(sx, sy)
+    assert(spx[0] < 80u8 and spx[1] > 150u8 and spx[2] > 220u8)
+}

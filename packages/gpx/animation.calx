@@ -1,0 +1,307 @@
+/// Time-based animations, easing curves, and closed-form spring physics.
+import std.math
+
+pub const TAU: f32 = 6.283185307179586f32
+pub const PI: f32 = 3.141592653589793f32
+
+pub enum EasingKind {
+    Linear
+    Quadratic
+    EaseInOut
+    EaseOutQuint
+    Heartbeat
+    BounceLinear
+    BounceEaseInOut
+    Pulsating { min: f32, max: f32 }
+    Custom(fn(f32) -> f32)
+}
+
+impl EasingKind {
+    pub fn evaluate(self, t: f32) -> f32 {
+        return match self {
+            Linear => t,
+            Quadratic => t * t,
+            EaseInOut => ease_in_out(t),
+            EaseOutQuint => ease_out_quint(t),
+            Heartbeat => heartbeat(t),
+            BounceLinear => if t < 0.5f32 { t * 2.0f32 } else { (1.0f32 - t) * 2.0f32 },
+            BounceEaseInOut => if t < 0.5f32 { ease_in_out(t * 2.0f32) } else { ease_in_out((1.0f32 - t) * 2.0f32) },
+            Pulsating { min, max } => pulsating_between(min, max, t),
+            Custom(f) => f(t),
+        }
+    }
+}
+
+pub fn ease_linear(t: f32) -> f32 {
+    return t
+}
+
+pub fn ease_quadratic(t: f32) -> f32 {
+    return t * t
+}
+
+pub fn ease_in_out(t: f32) -> f32 {
+    if t < 0.5f32 {
+        return 2.0f32 * t * t
+    }
+    let x = 2.0f32 - 2.0f32 * t
+    return 1.0f32 - x * x * 0.5f32
+}
+
+pub fn ease_out_quint(t: f32) -> f32 {
+    let inv = 1.0f32 - t
+    return 1.0f32 - inv * inv * inv * inv * inv
+}
+
+fn beat_pulse(t: f32, center: f32, width: f32, height: f32) -> f32 {
+    let x = (t - center) / width
+    return height * f32.nearest(math.exp(f64(-(x * x))))
+}
+
+pub fn heartbeat(t: f32) -> f32 {
+    return beat_pulse(t, 0.2f32, 0.06f32, 1.0f32) + beat_pulse(t, 0.4f32, 0.05f32, 0.58f32)
+}
+
+pub fn pulsating_between(min: f32, max: f32, t: f32) -> f32 {
+    let s = f32.nearest(math.sin(f64(t) * 2.0 * f64(PI)))
+    let breath = (s * s * s + s) * 0.5f32
+    return min + (breath + 1.0f32) * 0.5f32 * (max - min)
+}
+
+/// Time-based animation configuration (durations in milliseconds or nanoseconds).
+pub struct Animation {
+    pub duration_ns: i64 = 200_000_000i64
+    pub oneshot: bool = true
+    pub synced: bool = false
+    pub easing: EasingKind
+    pub max_fps: f32? = none
+    pub steps: i32? = none
+}
+
+impl Animation {
+    pub fn from_ms(ms: i64) -> Animation {
+        assert(ms >= 0, "Animation duration must not be negative")
+        return Animation { duration_ns: ms * 1_000_000i64, easing: EasingKind.Linear }
+    }
+
+    pub fn from_ns(ns: i64) -> Animation {
+        assert(ns >= 0, "Animation duration must not be negative")
+        return Animation { duration_ns: ns, easing: EasingKind.Linear }
+    }
+
+    pub fn repeat(self) -> Animation {
+        assert(self.duration_ns > 0, "A repeating animation needs a positive duration")
+        return Animation {
+            duration_ns: self.duration_ns,
+            oneshot: false,
+            synced: self.synced,
+            easing: self.easing,
+            max_fps: self.max_fps,
+            steps: self.steps,
+        }
+    }
+
+    pub fn repeat_synced(self) -> Animation {
+        assert(self.duration_ns > 0, "A repeating animation needs a positive duration")
+        return Animation {
+            duration_ns: self.duration_ns,
+            oneshot: false,
+            synced: true,
+            easing: self.easing,
+            max_fps: self.max_fps,
+            steps: self.steps,
+        }
+    }
+
+    pub fn with_easing(self, easing: EasingKind) -> Animation {
+        return Animation {
+            duration_ns: self.duration_ns,
+            oneshot: self.oneshot,
+            synced: self.synced,
+            easing,
+            max_fps: self.max_fps,
+            steps: self.steps,
+        }
+    }
+
+    pub fn with_max_fps(self, fps: f32) -> Animation {
+        let valid: f32? = if fps > 0.0f32 and fps.is_finite() { some(fps) } else { none }
+        return Animation {
+            duration_ns: self.duration_ns,
+            oneshot: self.oneshot,
+            synced: self.synced,
+            easing: self.easing,
+            max_fps: valid,
+            steps: self.steps,
+        }
+    }
+
+    pub fn with_steps(self, steps: i32) -> Animation {
+        let valid: i32? = if steps > 0 { some(steps) } else { none }
+        return Animation {
+            duration_ns: self.duration_ns,
+            oneshot: self.oneshot,
+            synced: self.synced,
+            easing: self.easing,
+            max_fps: self.max_fps,
+            steps: valid,
+        }
+    }
+
+    /// Evaluates eased progress and whether the animation finished at `elapsed_ns`.
+    pub fn sample(self, elapsed_ns: i64, reduce_motion: bool) -> (f32, bool) {
+        if reduce_motion {
+            let d = if self.oneshot { 1.0f32 } else { 0.0f32 }
+            return (self.easing.evaluate(d), true)
+        }
+        let clamped_elapsed = if elapsed_ns < 0 { 0i64 } else { elapsed_ns }
+        if self.duration_ns <= 0 {
+            return (self.easing.evaluate(1.0f32), true)
+        }
+        var delta = f32.nearest(f64.nearest(clamped_elapsed) / f64.nearest(self.duration_ns))
+        var done = false
+        if let steps = self.steps {
+            let step_idx = (clamped_elapsed * i64(steps)) / self.duration_ns
+            if self.oneshot and step_idx >= i64(steps) {
+                delta = 1.0f32
+                done = true
+            } else {
+                let mod_step = step_idx % i64(steps)
+                delta = f32.nearest(mod_step) / f32.nearest(steps)
+            }
+        } else if delta >= 1.0f32 {
+            if self.oneshot {
+                delta = 1.0f32
+                done = true
+            } else {
+                let rem = clamped_elapsed % self.duration_ns
+                delta = f32.nearest(f64.nearest(rem) / f64.nearest(self.duration_ns))
+            }
+        }
+        return (self.easing.evaluate(delta), done)
+    }
+}
+
+pub struct SpringState {
+    pub position: f32 = 0.0f32
+    pub velocity: f32 = 0.0f32
+}
+
+pub struct SpringConfig {
+    pub stiffness: f32 = 170.0f32
+    pub damping: f32 = 26.0768096f32
+    pub mass: f32 = 1.0f32
+}
+
+const CRITICAL_TOLERANCE: f32 = 1e-4f32
+
+impl SpringConfig {
+    pub fn default_spring() -> SpringConfig {
+        let s = 170.0f32
+        return SpringConfig { stiffness: s, damping: 2.0f32 * s.sqrt(), mass: 1.0f32 }
+    }
+
+    pub fn canonical(self) -> (f32, f32) {
+        let w0 = (self.stiffness / self.mass).sqrt()
+        let zeta = self.damping / (2.0f32 * (self.stiffness * self.mass).sqrt())
+        return (w0, zeta)
+    }
+
+    pub fn propagator(self, dt: f32) -> (f32, f32, f32, f32) {
+        let (w0, z) = self.canonical()
+        if z < 1.0f32 - CRITICAL_TOLERANCE {
+            let decay = z * w0
+            let wd = w0 * (1.0f32 - z * z).sqrt()
+            let e = f32.nearest(math.exp(f64(-decay * dt)))
+            let s = f32.nearest(math.sin(f64(wd * dt)))
+            let co = f32.nearest(math.cos(f64(wd * dt)))
+            let sw = s / wd
+            return (e * (co + decay * sw), e * sw, -e * w0 * w0 * sw, e * (co - decay * sw))
+        }
+        if z > 1.0f32 + CRITICAL_TOLERANCE {
+            let r = (z * z - 1.0f32).sqrt()
+            let slow = -w0 / (z + r)
+            let fast = -w0 * (z + r)
+            let den = slow - fast
+            let es = f32.nearest(math.exp(f64(slow * dt)))
+            let ef = f32.nearest(math.exp(f64(fast * dt)))
+            return (
+                (-fast * es + slow * ef) / den,
+                (es - ef) / den,
+                slow * fast * (ef - es) / den,
+                (slow * es - fast * ef) / den,
+            )
+        }
+        let ex = f32.nearest(math.exp(f64(-w0 * dt)))
+        return (ex * (1.0f32 + w0 * dt), ex * dt, -ex * w0 * w0 * dt, ex * (1.0f32 - w0 * dt))
+    }
+
+    pub fn step(self, state: SpringState, target: f32, dt: f32) -> SpringState {
+        let (a, b, c, d) = self.propagator(dt)
+        let x = state.position - target
+        let v = state.velocity
+        return SpringState { position: target + a * x + b * v, velocity: c * x + d * v }
+    }
+
+    pub fn is_settled(self, state: SpringState, target: f32, epsilon: f32) -> bool {
+        if not epsilon.is_finite() or epsilon < 0.0f32 {
+            return false
+        }
+        let w0 = (self.stiffness / self.mass).sqrt()
+        return (state.position - target).abs() <= epsilon and state.velocity.abs() <= epsilon * w0
+    }
+}
+
+pub enum SpringPlayback: u8 {
+    Running = 0
+    Paused = 1
+    Stopped = 2
+    Completed = 3
+    Cancelled = 4
+}
+
+pub struct SpringAnimation {
+    pub config: SpringConfig = SpringConfig()
+    pub target: f32 = 0.0f32
+    pub epsilon: f32 = 0.001f32
+    pub initial: f32? = none
+    pub playback: SpringPlayback = SpringPlayback.Running
+}
+
+impl SpringAnimation {
+    pub fn new(config: SpringConfig) -> SpringAnimation {
+        return SpringAnimation { config }
+    }
+
+    pub fn to(self, target: f32) -> SpringAnimation {
+        return SpringAnimation {
+            config: self.config,
+            target,
+            epsilon: self.epsilon,
+            initial: self.initial,
+            playback: self.playback,
+        }
+    }
+
+    pub fn from(self, initial: f32) -> SpringAnimation {
+        return SpringAnimation {
+            config: self.config,
+            target: self.target,
+            epsilon: self.epsilon,
+            initial: some(initial),
+            playback: self.playback,
+        }
+    }
+}
+
+@test
+fn test_spring_closed_form_invariance() {
+    let cfg = SpringConfig.default_spring()
+    let s0 = SpringState { position: 0.0f32, velocity: 0.0f32 }
+    let one = cfg.step(s0, 100.0f32, 0.2f32)
+    let half = cfg.step(cfg.step(s0, 100.0f32, 0.1f32), 100.0f32, 0.1f32)
+    assert((one.position - half.position).abs() < 1e-3f32)
+    assert((one.velocity - half.velocity).abs() < 1e-2f32)
+    let settled = cfg.step(s0, 100.0f32, 5.0f32)
+    assert(cfg.is_settled(settled, 100.0f32, 0.001f32))
+}

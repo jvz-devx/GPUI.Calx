@@ -1,0 +1,15 @@
+[package]
+name = "gpx_desktop"
+version = "0.1.0"
+description = "Cross-platform desktop app launcher for GPUI.Calx"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }
+gpx_platform_headless = { path = "../gpx_platform_headless" }
+gpx_platform_mac = { path = "../gpx_platform_mac" }
+gpx_renderer_wgpu = { path = "../gpx_renderer_wgpu" }
+gpx_platform_linux = { path = "../gpx_platform_linux" }
+gpx_platform_windows = { path = "../gpx_platform_windows" }
+gpx_cross_native = { path = "../gpx_cross_native" }

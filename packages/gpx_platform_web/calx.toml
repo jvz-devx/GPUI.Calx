@@ -1,0 +1,9 @@
+[package]
+name = "gpx_platform_web"
+version = "0.1.0"
+description = "WebAssembly and browser WebGPU/DOM bridge backend for GPUI.Calx"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }

@@ -1,0 +1,512 @@
+/// Pure-Calx CPU software rasterizer (ports SoftwarePixels, SoftwareRaster, Png).
+import std.math
+import std.image.png
+import atlas.{SoftwareAtlas}
+import color.{Rgba, rgb}
+import geometry.{Bounds, Corners, clamp_f32, clamp_i32, max_f32, max_i32, min_f32, min_i32}
+import path_builder.{PathVertex}
+import scene.{InsetShadow, MonochromeSprite, PathPrimitive, PolychromeSprite, Quad, Scene, Shadow, SurfaceSprite, Underline}
+import style.{Background, BackgroundKind, BorderStyle}
+
+pub struct SoftwarePixels {
+    pub width: i32
+    pub height: i32
+    pub pixels: List<u8>
+}
+
+impl SoftwarePixels {
+    pub fn new(width: i32, height: i32, clear: Rgba) -> SoftwarePixels {
+        let n_px = usize.wrap(max_i32(0, width) * max_i32(0, height))
+        let count = n_px * 4usize
+        var px = List<u8>()
+        px.reserve(count)
+        let c = clear.to_rgba8()
+        let packed = u32(c[0]) | (u32(c[1]) << 8u32) | (u32(c[2]) << 16u32) | (u32(c[3]) << 24u32)
+        unsafe {
+            px.set_len(count)
+            let p32 = px.as_mut_ptr().cast<u32>()
+            for i in 0usize..n_px {
+                p32.add(i).write(packed)
+            }
+        }
+        return SoftwarePixels { width, height, pixels: px }
+    }
+
+    pub fn get_pixel(self, x: i32, y: i32) -> [u8; 4] {
+        if x < 0 or y < 0 or x >= self.width or y >= self.height {
+            return [0u8, 0u8, 0u8, 0u8]
+        }
+        let base = usize.wrap((y * self.width + x) * 4)
+        return [self.pixels[base], self.pixels[base + 1usize], self.pixels[base + 2usize], self.pixels[base + 3usize]]
+    }
+
+    /// Fast in-bounds integer straight-alpha blend of RGBA8 `(sr, sg, sb, sa)` at byte offset `base`.
+    fn blend_rgba8_at(mut self, base: usize, sr: u8, sg: u8, sb: u8, sa: u8) {
+        if sa == 0u8 { return }
+        if sa == 255u8 {
+            self.pixels[base] = sr
+            self.pixels[base + 1usize] = sg
+            self.pixels[base + 2usize] = sb
+            self.pixels[base + 3usize] = 255u8
+            return
+        }
+        let da = self.pixels[base + 3usize]
+        if da == 0u8 {
+            self.pixels[base] = sr
+            self.pixels[base + 1usize] = sg
+            self.pixels[base + 2usize] = sb
+            self.pixels[base + 3usize] = sa
+            return
+        }
+        let sa32 = u32(sa)
+        let inv = 255u32 - sa32
+        if da == 255u8 {
+            // Fast path: opaque destination (99% of UI pixels) — avoids division!
+            self.pixels[base] = u8.wrap((u32(sr) * sa32 + u32(self.pixels[base]) * inv + 127u32) / 255u32)
+            self.pixels[base + 1usize] = u8.wrap((u32(sg) * sa32 + u32(self.pixels[base + 1usize]) * inv + 127u32) / 255u32)
+            self.pixels[base + 2usize] = u8.wrap((u32(sb) * sa32 + u32(self.pixels[base + 2usize]) * inv + 127u32) / 255u32)
+            self.pixels[base + 3usize] = 255u8
+            return
+        }
+        let da_inv = (u32(da) * inv + 127u32) / 255u32
+        let out_a = sa32 + da_inv
+        if out_a == 0u32 { return }
+        let half = out_a / 2u32
+        self.pixels[base] = u8.wrap((u32(sr) * sa32 + u32(self.pixels[base]) * da_inv + half) / out_a)
+        self.pixels[base + 1usize] = u8.wrap((u32(sg) * sa32 + u32(self.pixels[base + 1usize]) * da_inv + half) / out_a)
+        self.pixels[base + 2usize] = u8.wrap((u32(sb) * sa32 + u32(self.pixels[base + 2usize]) * da_inv + half) / out_a)
+        self.pixels[base + 3usize] = u8.wrap(if out_a > 255u32 { 255u32 } else { out_a })
+    }
+
+    /// Bulk-fills an opaque horizontal span `[x0, x1)` on scanline `y` with `(r, g, b, 255)` via `u32` stores.
+    fn fill_opaque_span(mut self, y: i32, x0: i32, x1: i32, r: u8, g: u8, b: u8) {
+        if x1 <= x0 { return }
+        let packed = u32(r) | (u32(g) << 8u32) | (u32(b) << 16u32) | 0xff000000u32
+        let start = usize.wrap(y * self.width + x0)
+        let end = usize.wrap(y * self.width + x1)
+        unsafe {
+            let p32 = self.pixels.as_mut_ptr().cast<u32>()
+            for i in start..end {
+                p32.add(i).write(packed)
+            }
+        }
+    }
+
+    pub fn blend_pixel(mut self, x: i32, y: i32, src: Rgba) {
+        if x < 0 or y < 0 or x >= self.width or y >= self.height or src.a <= 0.0f32 {
+            return
+        }
+        let c = src.to_rgba8()
+        let base = usize.wrap((y * self.width + x) * 4)
+        self.blend_rgba8_at(base, c[0], c[1], c[2], c[3])
+    }
+
+    pub fn encode_png(self) -> List<u8> {
+        return png.encode(usize.wrap(self.width), usize.wrap(self.height), 4usize, self.pixels)
+    }
+
+    pub fn diff_pixel_count(self, other: SoftwarePixels, channel_tolerance: i32 = 2) -> usize {
+        if self.width != other.width or self.height != other.height {
+            return usize.wrap(max_i32(self.width * self.height, other.width * other.height))
+        }
+        var diffs: usize = 0
+        let n = usize.wrap(self.width * self.height)
+        for i in 0usize..n {
+            let base = i * 4usize
+            if (i32(self.pixels[base]) - i32(other.pixels[base])).abs() > channel_tolerance or
+                (i32(self.pixels[base + 1usize]) - i32(other.pixels[base + 1usize])).abs() > channel_tolerance or
+                (i32(self.pixels[base + 2usize]) - i32(other.pixels[base + 2usize])).abs() > channel_tolerance or
+                (i32(self.pixels[base + 3usize]) - i32(other.pixels[base + 3usize])).abs() > channel_tolerance {
+                diffs += 1usize
+            }
+        }
+        return diffs
+    }
+}
+
+fn rounded_rect_sdf(px: f32, py: f32, bounds: Bounds, radii: Corners) -> f32 {
+    let half_w = bounds.width() * 0.5f32
+    let half_h = bounds.height() * 0.5f32
+    let dx = px - (bounds.left() + half_w)
+    let dy = py - (bounds.top() + half_h)
+    let r = if dx < 0.0f32 {
+        if dy < 0.0f32 { radii.top_left } else { radii.bottom_left }
+    } else {
+        if dy < 0.0f32 { radii.top_right } else { radii.bottom_right }
+    }
+    let cr = min_f32(r, min_f32(half_w, half_h))
+    let qx = dx.abs() - (half_w - cr)
+    let qy = dy.abs() - (half_h - cr)
+    let ox = max_f32(qx, 0.0f32)
+    let oy = max_f32(qy, 0.0f32)
+    return (ox * ox + oy * oy).sqrt() + min_f32(max_f32(qx, qy), 0.0f32) - cr
+}
+
+fn eval_background(bg: Background, px: f32, py: f32, bounds: Bounds) -> Rgba {
+    if bg.kind == BackgroundKind.Solid { return bg.color0 }
+    if bg.kind == BackgroundKind.LinearGradient or bg.kind == BackgroundKind.LinearGradientOklab {
+        let rad = f64(bg.angle) * 3.141592653589793 / 180.0
+        let dir_x = f32.nearest(math.sin(rad))
+        let dir_y = f32.nearest(-math.cos(rad))
+        let half_len = (bounds.width() * dir_x.abs() + bounds.height() * dir_y.abs()) * 0.5f32
+        let proj = (px - (bounds.left() + bounds.width() * 0.5f32)) * dir_x + (py - (bounds.top() + bounds.height() * 0.5f32)) * dir_y
+        let raw_t = if half_len > 1e-6f32 { (proj + half_len) / (2.0f32 * half_len) } else { 0.0f32 }
+        let span = bg.stop1 - bg.stop0
+        let t = if span.abs() > 1e-6f32 { clamp_f32((raw_t - bg.stop0) / span, 0.0f32, 1.0f32) } else { 0.0f32 }
+        return if bg.kind == BackgroundKind.LinearGradientOklab { bg.color0.lerp_oklab(bg.color1, t) } else { bg.color0.lerp_srgb(bg.color1, t) }
+    }
+    if bg.kind == BackgroundKind.PatternSlash {
+        let w = max_f32(1.0f32, bg.stop0)
+        let period = w + max_f32(1.0f32, bg.stop1)
+        let coord = (px - bounds.left()) + (py - bounds.top())
+        let m = coord - (coord / period).floor() * period
+        return if m <= w { bg.color0 } else { Rgba.transparent() }
+    }
+    if bg.kind == BackgroundKind.Checkerboard {
+        let cell = max_f32(1.0f32, bg.stop0)
+        let ix = i32.saturate(((px - bounds.left()) / cell).floor())
+        let iy = i32.saturate(((py - bounds.top()) / cell).floor())
+        return if ((ix + iy) & 1) == 1 { bg.color0 } else { Rgba.transparent() }
+    }
+    return bg.color0
+}
+
+fn clip_rect_for(bounds: Bounds, mask: Bounds, fb_w: i32, fb_h: i32) -> (i32, i32, i32, i32) {
+    let clipped = if mask.is_empty() { bounds } else { bounds.intersect(mask) }
+    return (
+        clamp_i32(i32.saturate(clipped.left().floor()), 0, fb_w),
+        clamp_i32(i32.saturate(clipped.top().floor()), 0, fb_h),
+        clamp_i32(i32.saturate(clipped.right().ceil()), 0, fb_w),
+        clamp_i32(i32.saturate(clipped.bottom().ceil()), 0, fb_h),
+    )
+}
+
+fn rasterize_quad(target: mut SoftwarePixels, q: Quad) {
+    let (x0, y0, x1, y1) = clip_rect_for(q.bounds, q.content_mask, target.width, target.height)
+    if x1 <= x0 or y1 <= y0 { return }
+    let has_fill = not q.background.is_transparent()
+    let has_border = not q.border_widths.is_zero() and not q.border_color.is_transparent()
+    if not has_fill and not has_border { return }
+
+    // Fast path: solid fill with no border — skips per-pixel SDF inside the entire opaque interior!
+    if has_fill and not has_border and q.background.kind == BackgroundKind.Solid {
+        let c = q.background.color0.to_rgba8()
+        let max_r = max_f32(max_f32(q.corner_radii.top_left, q.corner_radii.top_right), max_f32(q.corner_radii.bottom_left, q.corner_radii.bottom_right))
+        let r_pad = i32.saturate(max_r.ceil()) + 1
+        let ix0 = clamp_i32(i32.saturate(q.bounds.left().ceil()) + r_pad, x0, x1)
+        let ix1 = clamp_i32(i32.saturate(q.bounds.right().floor()) - r_pad, ix0, x1)
+        let iy0 = clamp_i32(i32.saturate(q.bounds.top().ceil()) + r_pad, y0, y1)
+        let iy1 = clamp_i32(i32.saturate(q.bounds.bottom().floor()) - r_pad, iy0, y1)
+        let inner_x0 = clamp_i32(i32.saturate(q.bounds.left().ceil()) + 1, x0, x1)
+        let inner_x1 = clamp_i32(i32.saturate(q.bounds.right().floor()) - 1, inner_x0, x1)
+        if c[3] == 255u8 {
+            let sr = c[0]; let sg = c[1]; let sb = c[2]
+            for y in y0..y1 {
+                let in_mid_y = y >= iy0 and y < iy1
+                let span_x0 = if in_mid_y { inner_x0 } else { ix0 }
+                let span_x1 = if in_mid_y { inner_x1 } else { ix1 }
+                let py = f32.nearest(y) + 0.5f32
+                let row_off = y * target.width
+                for x in x0..span_x0 {
+                    let cov = clamp_f32(0.5f32 - rounded_rect_sdf(f32.nearest(x) + 0.5f32, py, q.bounds, q.corner_radii), 0.0f32, 1.0f32)
+                    if cov > 0.0f32 {
+                        target.blend_rgba8_at(usize.wrap((row_off + x) * 4), sr, sg, sb, u8.wrap(i32.saturate(cov * 255.0f32 + 0.5f32)))
+                    }
+                }
+                if span_x1 > span_x0 {
+                    target.fill_opaque_span(y, span_x0, span_x1, sr, sg, sb)
+                }
+                for x in span_x1..x1 {
+                    let cov = clamp_f32(0.5f32 - rounded_rect_sdf(f32.nearest(x) + 0.5f32, py, q.bounds, q.corner_radii), 0.0f32, 1.0f32)
+                    if cov > 0.0f32 {
+                        target.blend_rgba8_at(usize.wrap((row_off + x) * 4), sr, sg, sb, u8.wrap(i32.saturate(cov * 255.0f32 + 0.5f32)))
+                    }
+                }
+            }
+            return
+        }
+    }
+
+    let inner = q.bounds.inset(q.border_widths)
+    let inner_radii = Corners {
+        top_left: max_f32(0.0f32, q.corner_radii.top_left - max_f32(q.border_widths.top, q.border_widths.left)),
+        top_right: max_f32(0.0f32, q.corner_radii.top_right - max_f32(q.border_widths.top, q.border_widths.right)),
+        bottom_right: max_f32(0.0f32, q.corner_radii.bottom_right - max_f32(q.border_widths.bottom, q.border_widths.right)),
+        bottom_left: max_f32(0.0f32, q.corner_radii.bottom_left - max_f32(q.border_widths.bottom, q.border_widths.left)),
+    }
+    let bc = q.border_color.to_rgba8()
+    for y in y0..y1 {
+        let py = f32.nearest(y) + 0.5f32
+        let row_off = y * target.width
+        for x in x0..x1 {
+            let px = f32.nearest(x) + 0.5f32
+            let cov_outer = clamp_f32(0.5f32 - rounded_rect_sdf(px, py, q.bounds, q.corner_radii), 0.0f32, 1.0f32)
+            if cov_outer <= 0.0f32 { continue }
+            let base = usize.wrap((row_off + x) * 4)
+            if has_fill {
+                let fc = eval_background(q.background, px, py, q.bounds)
+                if fc.a > 0.0f32 {
+                    let f8 = fc.opacity(cov_outer).to_rgba8()
+                    target.blend_rgba8_at(base, f8[0], f8[1], f8[2], f8[3])
+                }
+            }
+            if has_border {
+                let cov_inner = clamp_f32(0.5f32 - rounded_rect_sdf(px, py, inner, inner_radii), 0.0f32, 1.0f32)
+                var border_cov = max_f32(0.0f32, cov_outer - cov_inner)
+                if q.border_style == BorderStyle.Dashed and border_cov > 0.0f32 and (((x + y) / 6) & 1) == 1 {
+                    border_cov = 0.0f32
+                }
+                if border_cov > 0.0f32 {
+                    let ba = u8.wrap(i32.saturate(f32(bc[3]) * border_cov + 0.5f32))
+                    target.blend_rgba8_at(base, bc[0], bc[1], bc[2], ba)
+                }
+            }
+        }
+    }
+}
+
+fn rasterize_shadow(target: mut SoftwarePixels, s: Shadow) {
+    if s.color.is_transparent() { return }
+    let (x0, y0, x1, y1) = clip_rect_for(s.bounds.expand(s.blur_radius * 2.5f32 + 1.0f32), s.content_mask, target.width, target.height)
+    let sigma = max_f32(0.5f32, s.blur_radius * 0.5f32)
+    let inv_2sig2 = -1.0 / (2.0 * f64(sigma) * f64(sigma))
+    let c = s.color.to_rgba8()
+    for y in y0..y1 {
+        let py = f32.nearest(y) + 0.5f32
+        let row_off = y * target.width
+        for x in x0..x1 {
+            let d = rounded_rect_sdf(f32.nearest(x) + 0.5f32, py, s.bounds, s.corner_radii)
+            let cov = if d <= 0.0f32 { 1.0f32 } else { f32.nearest(math.exp(f64(d * d) * inv_2sig2)) }
+            if cov > 0.002f32 {
+                target.blend_rgba8_at(usize.wrap((row_off + x) * 4), c[0], c[1], c[2], u8.wrap(i32.saturate(f32(c[3]) * cov + 0.5f32)))
+            }
+        }
+    }
+}
+
+fn rasterize_inset_shadow(target: mut SoftwarePixels, s: InsetShadow) {
+    if s.color.is_transparent() { return }
+    let (x0, y0, x1, y1) = clip_rect_for(s.bounds, s.content_mask, target.width, target.height)
+    let sigma = max_f32(0.5f32, s.blur_radius * 0.5f32)
+    let inv_2sig2 = -1.0 / (2.0 * f64(sigma) * f64(sigma))
+    let c = s.color.to_rgba8()
+    for y in y0..y1 {
+        let py = f32.nearest(y) + 0.5f32
+        let row_off = y * target.width
+        for x in x0..x1 {
+            let px = f32.nearest(x) + 0.5f32
+            let cov_outer = clamp_f32(0.5f32 - rounded_rect_sdf(px, py, s.bounds, s.corner_radii), 0.0f32, 1.0f32)
+            if cov_outer <= 0.0f32 { continue }
+            let d_hole = rounded_rect_sdf(px, py, s.hole_bounds, s.hole_corner_radii)
+            let hole_cov = if d_hole <= 0.0f32 { 1.0f32 } else { f32.nearest(math.exp(f64(d_hole * d_hole) * inv_2sig2)) }
+            let alpha = cov_outer * (1.0f32 - hole_cov)
+            if alpha > 0.002f32 {
+                target.blend_rgba8_at(usize.wrap((row_off + x) * 4), c[0], c[1], c[2], u8.wrap(i32.saturate(f32(c[3]) * alpha + 0.5f32)))
+            }
+        }
+    }
+}
+
+fn rasterize_underline(target: mut SoftwarePixels, u: Underline) {
+    let (x0, y0, x1, y1) = clip_rect_for(u.bounds, u.content_mask, target.width, target.height)
+    let mid_y = u.bounds.top() + u.bounds.height() * 0.5f32
+    let half_t = max_f32(0.5f32, u.thickness * 0.5f32)
+    let c = u.color.to_rgba8()
+    for y in y0..y1 {
+        let py = f32.nearest(y) + 0.5f32
+        let row_off = y * target.width
+        for x in x0..x1 {
+            let wave_y = if u.wavy {
+                mid_y + f32.nearest(math.sin(f64(f32.nearest(x) + 0.5f32 - u.bounds.left()) * 0.7)) * max_f32(1.0f32, u.thickness)
+            } else { mid_y }
+            let cov = clamp_f32(half_t + 0.5f32 - (py - wave_y).abs(), 0.0f32, 1.0f32)
+            if cov > 0.0f32 {
+                target.blend_rgba8_at(usize.wrap((row_off + x) * 4), c[0], c[1], c[2], u8.wrap(i32.saturate(f32(c[3]) * cov + 0.5f32)))
+            }
+        }
+    }
+}
+
+fn rasterize_mono_sprite(target: mut SoftwarePixels, sp: MonochromeSprite, atlas: SoftwareAtlas) {
+    let (x0, y0, x1, y1) = clip_rect_for(sp.bounds, sp.content_mask, target.width, target.height)
+    if x1 <= x0 or y1 <= y0 { return }
+    let p_idx = usize(sp.tile.texture_id.index)
+    if p_idx >= atlas.mono_pages.len() { return }
+    let page_w = atlas.mono_pages[p_idx].width
+    let page_h = atlas.mono_pages[p_idx].height
+    let inv_bw = f32.nearest(sp.tile.bounds.width) / max_f32(1.0f32, sp.bounds.width())
+    let inv_bh = f32.nearest(sp.tile.bounds.height) / max_f32(1.0f32, sp.bounds.height())
+    let max_tx = max_i32(0, sp.tile.bounds.width - 1)
+    let max_ty = max_i32(0, sp.tile.bounds.height - 1)
+    let c = sp.color.to_rgba8()
+    let sr = c[0]; let sg = c[1]; let sb = c[2]; let sa_base = u32(c[3])
+    for y in y0..y1 {
+        let ty = sp.tile.bounds.y + clamp_i32(i32.saturate((f32.nearest(y) + 0.5f32 - sp.bounds.top()) * inv_bh), 0, max_ty)
+        if ty < 0 or ty >= page_h { continue }
+        let atlas_row = ty * page_w
+        let fb_row = y * target.width
+        for x in x0..x1 {
+            let tx = sp.tile.bounds.x + clamp_i32(i32.saturate((f32.nearest(x) + 0.5f32 - sp.bounds.left()) * inv_bw), 0, max_tx)
+            if tx < 0 or tx >= page_w { continue }
+            let a = atlas.mono_pages[p_idx].pixels[usize.wrap(atlas_row + tx)]
+            if a > 0u8 {
+                let eff_a = u8.wrap((u32(a) * sa_base + 127u32) / 255u32)
+                target.blend_rgba8_at(usize.wrap((fb_row + x) * 4), sr, sg, sb, eff_a)
+            }
+        }
+    }
+}
+
+fn rasterize_poly_sprite(target: mut SoftwarePixels, sp: PolychromeSprite, atlas: SoftwareAtlas) {
+    let (x0, y0, x1, y1) = clip_rect_for(sp.bounds, sp.content_mask, target.width, target.height)
+    if x1 <= x0 or y1 <= y0 { return }
+    let inv_bw = f32.nearest(sp.tile.bounds.width) / max_f32(1.0f32, sp.bounds.width())
+    let inv_bh = f32.nearest(sp.tile.bounds.height) / max_f32(1.0f32, sp.bounds.height())
+    let max_tx = max_i32(0, sp.tile.bounds.width - 1)
+    let max_ty = max_i32(0, sp.tile.bounds.height - 1)
+    for y in y0..y1 {
+        let py = f32.nearest(y) + 0.5f32
+        let ty = sp.tile.bounds.y + clamp_i32(i32.saturate((py - sp.bounds.top()) * inv_bh), 0, max_ty)
+        let row_off = y * target.width
+        for x in x0..x1 {
+            let px = f32.nearest(x) + 0.5f32
+            let cov = clamp_f32(0.5f32 - rounded_rect_sdf(px, py, sp.bounds, sp.corner_radii), 0.0f32, 1.0f32)
+            if cov <= 0.0f32 { continue }
+            let tx = sp.tile.bounds.x + clamp_i32(i32.saturate((px - sp.bounds.left()) * inv_bw), 0, max_tx)
+            let p = atlas.sample_poly(sp.tile.texture_id.index, tx, ty)
+            let eff_a = u8.wrap(i32.saturate(f32(p[3]) * sp.opacity * cov + 0.5f32))
+            if sp.grayscale {
+                let luma = u8.wrap((u32(p[0]) * 54u32 + u32(p[1]) * 183u32 + u32(p[2]) * 18u32) >> 8u32)
+                target.blend_rgba8_at(usize.wrap((row_off + x) * 4), luma, luma, luma, eff_a)
+            } else {
+                target.blend_rgba8_at(usize.wrap((row_off + x) * 4), p[0], p[1], p[2], eff_a)
+            }
+        }
+    }
+}
+
+fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    return (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+fn rasterize_path(target: mut SoftwarePixels, p: PathPrimitive, verts: List<PathVertex>) {
+    let (cx0, cy0, cx1, cy1) = clip_rect_for(p.bounds, p.content_mask, target.width, target.height)
+    let tris = p.vertex_count / 3usize
+    let is_solid = p.background.kind == BackgroundKind.Solid
+    let solid_c = p.background.color0.to_rgba8()
+    for ti in 0usize..tris {
+        let base = p.vertex_start + ti * 3usize
+        let v0 = verts[base]; let v1 = verts[base + 1usize]; let v2 = verts[base + 2usize]
+        let area = edge_fn(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y)
+        if area.abs() < 1e-6f32 { continue }
+        let inv_area = 1.0f32 / area
+        let tx0 = max_i32(cx0, i32.saturate(min_f32(v0.x, min_f32(v1.x, v2.x)).floor()))
+        let ty0 = max_i32(cy0, i32.saturate(min_f32(v0.y, min_f32(v1.y, v2.y)).floor()))
+        let tx1 = min_i32(cx1, i32.saturate(max_f32(v0.x, max_f32(v1.x, v2.x)).ceil()))
+        let ty1 = min_i32(cy1, i32.saturate(max_f32(v0.y, max_f32(v1.y, v2.y)).ceil()))
+        for y in ty0..ty1 {
+            let py = f32.nearest(y) + 0.5f32
+            let row_off = y * target.width
+            for x in tx0..tx1 {
+                let px = f32.nearest(x) + 0.5f32
+                let w0 = edge_fn(v1.x, v1.y, v2.x, v2.y, px, py) * inv_area
+                let w1 = edge_fn(v2.x, v2.y, v0.x, v0.y, px, py) * inv_area
+                let w2 = edge_fn(v0.x, v0.y, v1.x, v1.y, px, py) * inv_area
+                if w0 >= 0.0f32 and w1 >= 0.0f32 and w2 >= 0.0f32 {
+                    let s = w0 * v0.s + w1 * v1.s + w2 * v2.s
+                    let t = w0 * v0.t + w1 * v1.t + w2 * v2.t
+                    if s * s - t <= 0.0f32 {
+                        let off = usize.wrap((row_off + x) * 4)
+                        if is_solid {
+                            target.blend_rgba8_at(off, solid_c[0], solid_c[1], solid_c[2], solid_c[3])
+                        } else {
+                            let c8 = eval_background(p.background, px, py, p.bounds).to_rgba8()
+                            target.blend_rgba8_at(off, c8[0], c8[1], c8[2], c8[3])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Blits an external RGBA8 surface buffer inside a rounded-rect + clip mask.
+pub fn rasterize_surface_sprite(target: mut SoftwarePixels, s: SurfaceSprite, surface_pixels: SoftwarePixels) {
+    if surface_pixels.width <= 0 or surface_pixels.height <= 0 or s.bounds.width() <= 0.0f32 or s.bounds.height() <= 0.0f32 {
+        return
+    }
+    let (x0, y0, x1, y1) = clip_rect_for(s.bounds, s.content_mask, target.width, target.height)
+    if x1 <= x0 or y1 <= y0 { return }
+    let inv_bw = f32.nearest(surface_pixels.width) / s.bounds.width()
+    let inv_bh = f32.nearest(surface_pixels.height) / s.bounds.height()
+    let max_sx = surface_pixels.width - 1
+    let max_sy = surface_pixels.height - 1
+    let no_radius = s.corner_radii.top_left <= 0.0f32 and s.corner_radii.top_right <= 0.0f32 and s.corner_radii.bottom_left <= 0.0f32 and s.corner_radii.bottom_right <= 0.0f32
+    for y in y0..y1 {
+        let py = f32.nearest(y) + 0.5f32
+        let sy = clamp_i32(i32.saturate((py - s.bounds.top()) * inv_bh), 0, max_sy)
+        let srow = sy * surface_pixels.width
+        let fb_row = y * target.width
+        for x in x0..x1 {
+            let px = f32.nearest(x) + 0.5f32
+            let cov = if no_radius { 1.0f32 } else { clamp_f32(0.5f32 - rounded_rect_sdf(px, py, s.bounds, s.corner_radii), 0.0f32, 1.0f32) }
+            if cov <= 0.0f32 { continue }
+            let sx = clamp_i32(i32.saturate((px - s.bounds.left()) * inv_bw), 0, max_sx)
+            let sb = usize.wrap((srow + sx) * 4)
+            let eff_a = u8.wrap(i32.saturate(f32(surface_pixels.pixels[sb + 3usize]) * s.opacity * cov + 0.5f32))
+            target.blend_rgba8_at(usize.wrap((fb_row + x) * 4), surface_pixels.pixels[sb], surface_pixels.pixels[sb + 1usize], surface_pixels.pixels[sb + 2usize], eff_a)
+        }
+    }
+}
+
+/// Renders an entire `Scene` in exact paint batch order into a `SoftwarePixels` framebuffer, blitting any registered surfaces.
+pub fn rasterize_scene_with_surfaces(scene: Scene, atlas: SoftwareAtlas, surfaces: Map<u64, SoftwarePixels>, width: i32, height: i32) -> SoftwarePixels {
+    var fb = SoftwarePixels.new(width, height, scene.clear_color)
+    for batch in scene.batches {
+        let end = batch.start + batch.count
+        match batch.kind {
+            Shadow => { for i in batch.start..end { rasterize_shadow(mut fb, scene.shadows[i]) } },
+            Quad => { for i in batch.start..end { rasterize_quad(mut fb, scene.quads[i]) } },
+            InsetShadow => { for i in batch.start..end { rasterize_inset_shadow(mut fb, scene.inset_shadows[i]) } },
+            Underline => { for i in batch.start..end { rasterize_underline(mut fb, scene.underlines[i]) } },
+            MonochromeSprite => { for i in batch.start..end { rasterize_mono_sprite(mut fb, scene.mono_sprites[i], atlas) } },
+            PolychromeSprite => { for i in batch.start..end { rasterize_poly_sprite(mut fb, scene.poly_sprites[i], atlas) } },
+            Path => { for i in batch.start..end { rasterize_path(mut fb, scene.paths[i], scene.path_vertices) } },
+            Surface => {
+                for i in batch.start..end {
+                    let s: SurfaceSprite = scene.surfaces[i]
+                    if let spx = surfaces.find(s.surface_id.value) {
+                        rasterize_surface_sprite(mut fb, s, spx)
+                    }
+                }
+            },
+        }
+    }
+    return fb
+}
+
+/// Renders an entire `Scene` in exact paint batch order into a `SoftwarePixels` framebuffer.
+pub fn rasterize_scene(scene: Scene, atlas: SoftwareAtlas, width: i32, height: i32) -> SoftwarePixels {
+    return rasterize_scene_with_surfaces(scene, atlas, Map<u64, SoftwarePixels>(), width, height)
+}
+
+@test
+fn test_software_raster_and_png() {
+    var sc = Scene.new()
+    let mask = Bounds.new(0.0f32, 0.0f32, 64.0f32, 64.0f32)
+    _ = sc.insert_quad(Quad {
+        bounds: Bounds.new(8.0f32, 8.0f32, 48.0f32, 48.0f32),
+        corner_radii: Corners.all(4.0f32),
+        content_mask: mask,
+        background: Background.solid(rgb(0x3b82f6u32)),
+    })
+    let atlas = SoftwareAtlas.new(64)
+    let fb = rasterize_scene(sc, atlas, 64, 64)
+    let center = fb.get_pixel(32, 32)
+    assert(center[0] == 0x3bu8 and center[1] == 0x82u8 and center[2] == 0xf6u8 and center[3] == 255u8)
+    let corner = fb.get_pixel(0, 0)
+    assert(corner[0] == 0u8 and corner[1] == 0u8 and corner[2] == 0u8 and corner[3] == 255u8)
+    let encoded = fb.encode_png()
+    assert(encoded.len() > 64)
+    assert(encoded[0] == 0x89u8 and encoded[1] == b'P' and encoded[2] == b'N' and encoded[3] == b'G')
+}

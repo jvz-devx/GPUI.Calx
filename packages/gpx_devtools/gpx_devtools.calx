@@ -1,0 +1,77 @@
+/// Live DevTools Inspector model, frame profile summary, and inspector panel renderer (ports Gpx.DevTools).
+import gpx.accessibility.{AccessibilityRole}
+import gpx.element.{Element}
+import gpx.geometry.{Bounds}
+import gpx.platform.{WindowOptions}
+import gpx.window.{FrameProfile, Window}
+import gpx_kit.{KitTheme}
+
+pub struct InspectorNode {
+    pub id: String
+    pub role_name: String
+    pub label: String
+    pub bounds: Bounds
+    pub depth: i32 = 0
+}
+
+pub struct InspectorSnapshot {
+    pub window_title: String
+    pub profile: FrameProfile
+    pub nodes: List<InspectorNode>
+    pub stale_view_warnings: List<String>
+}
+
+pub fn capture_inspector_snapshot(win: Window) -> InspectorSnapshot {
+    var nodes = List<InspectorNode>()
+    let count = win.ax_tree.nodes.len()
+    for i in 0usize..count {
+        let ax = win.ax_tree.nodes[i].copy()
+        var depth: i32 = 0
+        var cur_parent = ax.parent_index
+        var hops: i32 = 0
+        while cur_parent >= 0 and usize.wrap(cur_parent) < count and hops < 64 {
+            depth += 1
+            cur_parent = win.ax_tree.nodes[usize.wrap(cur_parent)].parent_index
+            hops += 1
+        }
+        nodes.push(InspectorNode {
+            id: ax.id.copy(),
+            role_name: ax.role.ax_role_name(),
+            label: ax.label.copy(),
+            bounds: ax.bounds,
+            depth,
+        })
+    }
+    var warnings = List<String>()
+    for (vk, entry) in win.view_cache {
+        if entry.hit_count == 0u64 {
+            warnings.push("View cache entry '{vk}' (v{entry.version}) was populated but never reused.")
+        }
+    }
+    return InspectorSnapshot {
+        window_title: win.title.copy(),
+        profile: win.profile,
+        nodes,
+        stale_view_warnings: warnings,
+    }
+}
+
+pub fn render_inspector_panel(snap: InspectorSnapshot, theme: KitTheme) -> Element {
+    let hdr = Element.div().font_bold().text_sm().text_child("Inspector: {snap.window_title}")
+    let stats = Element.div().text_xs().text_color(theme.base.muted_foreground).text_child("Frame #{snap.profile.frame_number} | primitives={snap.profile.primitives} | batches={snap.profile.batches} | reused={snap.profile.reused_views} | ax={snap.profile.ax_nodes}")
+    var list = Element.div().id("inspector-tree").flex_col().gap_1().overflow_y_scroll().role(AccessibilityRole.Tree)
+    for n in snap.nodes {
+        let row = Element.div().id("insp-{n.id}").px_px(8.0f32).py_px(2.0f32).text_xs().role(AccessibilityRole.TreeItem).aria_label(n.id).text_child("{n.role_name} #{n.id} \"{n.label}\"")
+        list = list.child(row)
+    }
+    return Element.div().id("gpx-inspector").w_px(320.0f32).h_full().flex_col().gap_2().p_3().bg(theme.base.surface_elevated).border_1().border_color(theme.base.border).child(hdr).child(stats).child(list)
+}
+
+@test
+fn test_devtools_inspector_snapshot() {
+    let win = Window.new(1u64, WindowOptions.default_options("App"))
+    let snap = capture_inspector_snapshot(win)
+    assert(snap.window_title == "App")
+    let panel = render_inspector_panel(snap, KitTheme.dark())
+    assert(panel.children.len() == 3)
+}

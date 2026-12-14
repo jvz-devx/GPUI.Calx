@@ -1,0 +1,217 @@
+/// App runtime container, Globals, Clipboard, Displays, Power/Thermal state, Keymap, Actions, EntityStore, and Ui facade.
+import actions.{ActionRegistry}
+import assets.{ImageCache, ImageSource}
+import element.{CanvasDrawOp, Element}
+import entity.{Entity, EntityId, EntityStore, StateTracker}
+import geometry.{Point}
+import keymap.{KeyBinding, Keymap}
+import platform.{BackgroundExecutor, ClipboardItem, DisplayInfo, PowerMode, ScrollbarSettings, SystemWindowTabs, ThermalState, TimerQueue, WindowOptions}
+import scene.{SurfaceId}
+import style.{ObjectFit, Theme}
+import surface.{SurfaceHost}
+import text_style.{StyledText}
+import transformation.{Transformation}
+import window.{Window, WindowId}
+
+pub struct App {
+    pub entities: EntityStore
+    pub states: StateTracker
+    pub keymap: Keymap
+    pub actions: ActionRegistry
+    pub theme: Theme
+    pub windows: List<Window>
+    pub displays: List<DisplayInfo>
+    pub tabs: SystemWindowTabs
+    pub timers: TimerQueue
+    pub executor: BackgroundExecutor
+    pub image_cache: ImageCache
+    pub surface_host: SurfaceHost
+    pub clipboard: ClipboardItem? = none
+    pub primary_selection: String? = none
+    pub power_mode: PowerMode = PowerMode.Normal
+    pub thermal_state: ThermalState = ThermalState.Nominal
+    pub scrollbar_settings: ScrollbarSettings = ScrollbarSettings()
+    pub reduce_motion: bool = false
+    pub quit_requested: bool = false
+    pub globals: Map<String, String>
+    next_window_id: u64 = 1u64
+}
+
+impl App {
+    pub fn new() -> App {
+        var displays = List<DisplayInfo>()
+        displays.push(DisplayInfo())
+        return App {
+            entities: EntityStore.new(),
+            states: StateTracker.new(),
+            keymap: Keymap.new(),
+            actions: ActionRegistry.new(),
+            theme: Theme.dark(),
+            windows: List<Window>(),
+            displays,
+            tabs: SystemWindowTabs.new(),
+            timers: TimerQueue.new(),
+            executor: BackgroundExecutor.new(),
+            image_cache: ImageCache.new(),
+            surface_host: SurfaceHost.new(),
+            globals: Map<String, String>(),
+        }
+    }
+
+    pub fn now_ns(self) -> i64 {
+        return self.timers.now_ns
+    }
+
+    pub fn set_theme(mut self, theme: own Theme) {
+        self.theme = theme
+        self.refresh_all_windows()
+    }
+
+    pub fn bind_key(mut self, keys: String, action_name: String, context: String? = none, is_macos: bool = true) ! String {
+        let kb = try KeyBinding.new(keys, action_name, context, is_macos)
+        self.keymap.add_binding(kb)
+    }
+
+    pub fn unbind_key(mut self, keys: String, action_name: String, context: String? = none, is_macos: bool = true) ! String {
+        let kb = try KeyBinding.unbind(keys, action_name, context, is_macos)
+        self.keymap.add_binding(kb)
+    }
+
+    pub fn open_window(mut self, options: WindowOptions) -> WindowId {
+        let wid = self.next_window_id
+        self.next_window_id += 1u64
+        var w = Window.new(wid, options)
+        w.scrollbar_settings = self.scrollbar_settings
+        let tab_id = options.tabbing_identifier.copy() ?? String()
+        self.tabs.register(wid, options.title, tab_id)
+        self.windows.push(w)
+        return WindowId { id: wid }
+    }
+
+    pub fn close_window(mut self, id: WindowId) -> bool {
+        for i in 0usize..self.windows.len() {
+            if self.windows[i].id == id {
+                self.windows[i].closed = true
+                _ = self.windows.remove(i)
+                self.tabs.unregister(id.id)
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn window_index(self, id: WindowId) -> usize? {
+        for i in 0usize..self.windows.len() {
+            if self.windows[i].id == id {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    pub fn refresh_all_windows(mut self) {
+        for w in mut self.windows {
+            w.dirty = true
+        }
+    }
+
+    pub fn write_to_clipboard(mut self, item: own ClipboardItem) {
+        self.clipboard = some(item)
+    }
+
+    pub fn read_from_clipboard(self) -> ClipboardItem? {
+        if let c = self.clipboard {
+            return some(c.copy())
+        }
+        return none
+    }
+
+    pub fn write_primary_text(mut self, text: String) {
+        self.primary_selection = some(text.copy())
+    }
+
+    pub fn read_primary_text(self) -> String? {
+        if let s = self.primary_selection {
+            return some(s.copy())
+        }
+        return none
+    }
+
+    pub fn set_global(mut self, key: String, value: String) {
+        self.globals.insert(key.copy(), value.copy())
+        self.refresh_all_windows()
+    }
+
+    pub fn get_global(self, key: String) -> String? {
+        if let v = self.globals.find(key) {
+            return some(v.copy())
+        }
+        return none
+    }
+
+    pub fn new_entity<T>(mut self, value: own T, type_name: String = "Entity") -> Entity<T> {
+        return self.entities.insert(value, type_name)
+    }
+
+    pub fn notify(mut self, id: EntityId) {
+        self.entities.notify(id)
+        self.refresh_all_windows()
+    }
+
+    pub fn quit(mut self) {
+        self.quit_requested = true
+    }
+}
+
+/// Static GPUI-style element constructors (`ui_div`, `ui_text`, `ui_img`, `ui_svg`, `ui_canvas`, `ui_surface`, `ui_uniform_list`).
+pub fn ui_div() -> Element {
+    return Element.div()
+}
+
+pub fn ui_text(s: String) -> Element {
+    return Element.text(s)
+}
+
+pub fn ui_styled_text(st: own StyledText) -> Element {
+    return Element.styled_text(st)
+}
+
+pub fn ui_img(src: own ImageSource, fit: ObjectFit = ObjectFit.Contain, grayscale: bool = false) -> Element {
+    return Element.img(src, fit, grayscale)
+}
+
+pub fn ui_svg(key: String, bytes: own List<u8>, transform: Transformation = Transformation()) -> Element {
+    return Element.svg(key, bytes, transform)
+}
+
+pub fn ui_canvas(ops: own List<CanvasDrawOp>) -> Element {
+    return Element.canvas(ops)
+}
+
+pub fn ui_surface(id: SurfaceId, generation: u64, opacity: f32 = 1.0f32) -> Element {
+    return Element.surface(id, generation, opacity)
+}
+
+pub fn ui_uniform_list(id: String, item_count: usize, item_height: f32, scroll_offset_y: f32 = 0.0f32) -> Element {
+    return Element.uniform_list(id, item_count, item_height, scroll_offset_y)
+}
+
+pub fn ui_anchored(pos: Point, child: own Element) -> Element {
+    return Element.div().anchored_at(pos).child(child)
+}
+
+pub fn ui_deferred(priority: i32, child: own Element) -> Element {
+    return Element.div().deferred(priority).child(child)
+}
+
+@test
+fn test_app_windows_and_globals() ! String {
+    var app = App.new()
+    try app.bind_key("cmd-s", "doc::Save", some("Editor"))
+    app.set_global("mode", "vim")
+    assert(app.get_global("mode") == some(String("vim")))
+    let wid = app.open_window(WindowOptions.default_options("Main"))
+    assert(app.windows.len() == 1)
+    assert(app.close_window(wid))
+    assert(app.windows.len() == 0)
+}

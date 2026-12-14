@@ -1,0 +1,6 @@
+[package]
+name = "gpx"
+version = "0.1.0"
+description = "Core GPUI.Calx desktop UI framework"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"

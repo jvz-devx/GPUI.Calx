@@ -1,0 +1,345 @@
+/// Headless platform, deterministic TextSystem, virtual clock, TestAppContext, and VisualTestContext.
+import std.fs as stdfs
+import gpx.accessibility.{AccessibilityAction, AccessibilityNode, AccessibilityRole}
+import gpx.app.{App}
+import gpx.bitmap_font.{rasterize_bitmap_glyph}
+import gpx.color.{Rgba}
+import gpx.element.{Element, UiCommand}
+import gpx.geometry.{Bounds, IntBounds, Point, Size}
+import gpx.input.{KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollWheelEvent}
+import gpx.keymap.{Modifiers, parse_keystrokes}
+import gpx.platform.{DisplayInfo, PowerMode, PromptOptions, ThermalState, WindowOptions}
+import gpx.software_raster.{SoftwarePixels}
+import gpx.text_style.{Font, TextRun}
+import gpx.text_system.{FontId, FontMetrics, GlyphId, GlyphRasterParams, ShapedGlyph, ShapedLine, ShapedRun, TextSystem, shape_line_simple}
+import gpx.window.{WindowId}
+
+pub struct HeadlessTextSystem {
+    pub metrics: FontMetrics = FontMetrics()
+    families: Map<String, FontId>
+    next_font_id: i32 = 1
+}
+
+impl HeadlessTextSystem {
+    pub fn new() -> HeadlessTextSystem {
+        var families = Map<String, FontId>()
+        families.insert(String(".SystemUIFont"), FontId { id: 1 })
+        families.insert(String("monospace"), FontId { id: 2 })
+        return HeadlessTextSystem { metrics: FontMetrics(), families, next_font_id: 3 }
+    }
+}
+
+impl TextSystem for HeadlessTextSystem {
+    fn resolve_font(mut self, font: Font) -> FontId {
+        if let existing = self.families.get(font.family) {
+            return existing
+        }
+        let fid = FontId { id: self.next_font_id }
+        self.next_font_id += 1
+        self.families.insert(font.family.copy(), fid)
+        return fid
+    }
+
+    fn font_metrics(self, font_id: FontId) -> FontMetrics {
+        _ = font_id
+        return self.metrics
+    }
+
+    fn glyph_for_char(self, font_id: FontId, ch: u32) -> GlyphId? {
+        _ = font_id
+        return some(GlyphId { id: ch })
+    }
+
+    fn advance(self, font_id: FontId, glyph: GlyphId, font_size: f32) -> f32 {
+        _ = font_id
+        if glyph.id == 9u32 {
+            return font_size * 2.4f32
+        }
+        return font_size * 0.6f32
+    }
+
+    fn shape_line(mut self, text: String, font_size: f32, runs: List<TextRun>) -> ShapedLine {
+        if runs.len() == 0 {
+            return shape_line_simple(text, font_size, FontId { id: 1 }, self.metrics)
+        }
+        var out_runs = List<ShapedRun>()
+        var x_cursor = 0.0f32
+        var byte_pos: usize = 0usize
+        for tr in runs {
+            if byte_pos >= text.len() { break }
+            let end_pos = if byte_pos + tr.len <= text.len() { byte_pos + tr.len } else { text.len() }
+            let seg = text[byte_pos..end_pos]
+            let fid = self.resolve_font(tr.font)
+            let sub = shape_line_simple(seg, font_size, fid, self.metrics)
+            var shifted = List<ShapedGlyph>()
+            for sr in sub.runs {
+                for g in sr.glyphs {
+                    var ng = g
+                    ng.position.x += x_cursor
+                    ng.index += byte_pos
+                    shifted.push(ng)
+                }
+            }
+            out_runs.push(ShapedRun { font_id: fid, glyphs: shifted })
+            x_cursor += sub.width
+            byte_pos = end_pos
+        }
+        return ShapedLine {
+            text: text.copy(),
+            width: x_cursor,
+            ascent: self.metrics.ascent_px(font_size),
+            descent: self.metrics.descent_px(font_size),
+            font_size,
+            runs: out_runs,
+        }
+    }
+
+    fn raster_bounds(self, params: GlyphRasterParams) -> IntBounds {
+        let w = i32.saturate((params.font_size * 0.6f32 * params.scale_factor).ceil())
+        let h = i32.saturate((params.font_size * params.scale_factor).ceil())
+        let top = -i32.saturate((params.font_size * 0.8f32 * params.scale_factor).ceil())
+        return IntBounds.new(0, top, if w > 0 { w } else { 1 }, if h > 0 { h } else { 1 })
+    }
+
+    fn rasterize_glyph(self, params: GlyphRasterParams, bounds: IntBounds) -> List<u8> {
+        let mask = rasterize_bitmap_glyph(params.glyph.id, bounds.width, bounds.height)
+        if params.is_emoji {
+            var rgba = List<u8>()
+            rgba.reserve(mask.len() * 4usize)
+            for a in mask {
+                rgba.push(255u8)
+                rgba.push(204u8)
+                rgba.push(64u8)
+                rgba.push(a)
+            }
+            return rgba
+        }
+        return mask
+    }
+}
+
+pub struct RecordedPrompt {
+    pub message: String
+    pub detail: String
+    pub button_labels: List<String>
+    pub chosen_index: i32 = 0
+}
+
+pub struct HeadlessPlatform {
+    pub text_system: HeadlessTextSystem
+    pub displays: List<DisplayInfo>
+    pub prompts: List<RecordedPrompt>
+    pub next_prompt_answer: i32 = 0
+    pub open_urls: List<String>
+    pub revealed_paths: List<String>
+}
+
+impl HeadlessPlatform {
+    pub fn new(size: Size = Size { width: 800.0f32, height: 600.0f32 }, scale: f32 = 1.0f32) -> HeadlessPlatform {
+        var displays = List<DisplayInfo>()
+        displays.push(DisplayInfo {
+            id: 1u32,
+            is_primary: true,
+            scale_factor: scale,
+            refresh_hz: 60.0f32,
+            bounds: Bounds.new(0.0f32, 0.0f32, size.width, size.height),
+            visible_bounds: Bounds.new(0.0f32, 0.0f32, size.width, size.height),
+        })
+        return HeadlessPlatform {
+            text_system: HeadlessTextSystem.new(),
+            displays,
+            prompts: List<RecordedPrompt>(),
+            next_prompt_answer: 0,
+            open_urls: List<String>(),
+            revealed_paths: List<String>(),
+        }
+    }
+
+    pub fn show_prompt(mut self, opts: PromptOptions) -> i32 {
+        var labels = List<String>()
+        for b in opts.buttons {
+            labels.push(b.label.copy())
+        }
+        let ans = self.next_prompt_answer
+        self.prompts.push(RecordedPrompt {
+            message: opts.message.copy(),
+            detail: opts.detail.copy(),
+            button_labels: labels,
+            chosen_index: ans,
+        })
+        return ans
+    }
+
+    pub fn open_url(mut self, url: String) {
+        self.open_urls.push(url.copy())
+    }
+
+    pub fn reveal_path(mut self, path: String) {
+        self.revealed_paths.push(path.copy())
+    }
+}
+
+/// Deterministic headless test harness (ports GPUI.NET TestAppContext & VisualTestContext).
+pub struct TestAppContext {
+    pub app: App
+    pub platform: HeadlessPlatform
+    pub active_window: WindowId? = none
+    pub default_size: Size
+    pub default_scale: f32 = 1.0f32
+    pub fired_timers: List<String>
+    pub last_commands: List<UiCommand>
+}
+
+fn load_local_asset_file(path: String) -> List<u8>? {
+    if let ok(bytes) = stdfs.read(path) {
+        return some(bytes)
+    }
+    return none
+}
+
+impl TestAppContext {
+    pub fn new(width: f32 = 800.0f32, height: f32 = 600.0f32, scale: f32 = 1.0f32) -> TestAppContext {
+        let sz = Size.new(width, height)
+        var app = App.new()
+        let plat = HeadlessPlatform.new(sz, scale)
+        app.displays = plat.displays.copy()
+        return TestAppContext {
+            app,
+            platform: plat,
+            active_window: none,
+            default_size: sz,
+            default_scale: scale,
+            fired_timers: List<String>(),
+            last_commands: List<UiCommand>(),
+        }
+    }
+
+    pub fn open_window(mut self, title: String = "Headless") -> WindowId {
+        var opts = WindowOptions.default_options(title)
+        opts.size = self.default_size
+        opts.scale_factor = self.default_scale
+        let wid = self.app.open_window(opts)
+        if let idx = self.app.window_index(wid) {
+            self.app.windows[idx].asset_loader = some(load_local_asset_file)
+        }
+        self.active_window = some(wid)
+        return wid
+    }
+
+    pub fn draw(mut self, root: Element) {
+        let wid = self.active_window ?? self.open_window()
+        if let idx = self.app.window_index(wid) {
+            let now = self.app.now_ns()
+            self.app.windows[idx].draw(root, mut self.platform.text_system, now)
+        }
+    }
+
+    pub fn advance_clock_ms(mut self, ms: i64) -> usize {
+        let target = self.app.timers.now_ns + ms * 1_000_000i64
+        let fired = self.app.timers.advance_to(target)
+        for t in fired {
+            self.fired_timers.push(t.tag.copy())
+        }
+        return fired.len()
+    }
+
+    pub fn set_power_and_thermal(mut self, power: PowerMode, thermal: ThermalState) {
+        self.app.power_mode = power
+        self.app.thermal_state = thermal
+    }
+
+    pub fn simulate_click(mut self, pos: Point, modifiers: Modifiers = Modifiers()) -> List<UiCommand> {
+        var out = List<UiCommand>()
+        let wid = self.active_window else { return out }
+        let idx = self.app.window_index(wid) else { return out }
+        let km = self.app.keymap.copy()
+        _ = self.app.windows[idx].dispatch_input(PlatformInput.MouseMove(MouseMoveEvent { position: pos, modifiers }), km)
+        _ = self.app.windows[idx].dispatch_input(PlatformInput.MouseDown(MouseDownEvent { button: MouseButton.Left, position: pos, modifiers }), km)
+        out = self.app.windows[idx].dispatch_input(PlatformInput.MouseUp(MouseUpEvent { button: MouseButton.Left, position: pos, modifiers }), km)
+        self.last_commands = out.copy()
+        return out
+    }
+
+    pub fn simulate_mouse_move(mut self, pos: Point) {
+        let wid = self.active_window else { return }
+        let idx = self.app.window_index(wid) else { return }
+        let km = self.app.keymap.copy()
+        _ = self.app.windows[idx].dispatch_input(PlatformInput.MouseMove(MouseMoveEvent { position: pos }), km)
+    }
+
+    pub fn simulate_scroll(mut self, pos: Point, dx: f32, dy: f32) -> List<UiCommand> {
+        var out = List<UiCommand>()
+        let wid = self.active_window else { return out }
+        let idx = self.app.window_index(wid) else { return out }
+        let km = self.app.keymap.copy()
+        out = self.app.windows[idx].dispatch_input(PlatformInput.ScrollWheel(ScrollWheelEvent { position: pos, delta: Point.new(dx, dy) }), km)
+        self.last_commands = out.copy()
+        return out
+    }
+
+    pub fn simulate_keystrokes(mut self, spec: String, is_macos: bool = true) -> List<UiCommand> ! String {
+        let strokes = try parse_keystrokes(spec, is_macos)
+        var all = List<UiCommand>()
+        let wid = self.active_window else { return all }
+        let idx = self.app.window_index(wid) else { return all }
+        let km = self.app.keymap.copy()
+        for ks in strokes {
+            let down_cmds = self.app.windows[idx].dispatch_input(PlatformInput.KeyDown(KeyDownEvent { keystroke: ks.copy() }), km)
+            for c in down_cmds {
+                all.push(c.copy())
+            }
+            _ = self.app.windows[idx].dispatch_input(PlatformInput.KeyUp(KeyUpEvent { keystroke: ks.copy() }), km)
+        }
+        self.last_commands = all.copy()
+        return all
+    }
+
+    pub fn dispatch_ax_action(mut self, node_id: String, action: AccessibilityAction) -> List<UiCommand> {
+        var out = List<UiCommand>()
+        let wid = self.active_window else { return out }
+        let idx = self.app.window_index(wid) else { return out }
+        out = self.app.windows[idx].dispatch_ax_action(node_id, action)
+        self.last_commands = out.copy()
+        return out
+    }
+
+    pub fn ax_nodes(self) -> List<AccessibilityNode> {
+        let wid = self.active_window else { return List<AccessibilityNode>() }
+        let idx = self.app.window_index(wid) else { return List<AccessibilityNode>() }
+        return self.app.windows[idx].ax_tree.nodes.copy()
+    }
+
+    pub fn capture_frame(self) -> SoftwarePixels {
+        let wid = self.active_window else {
+            return SoftwarePixels.new(1, 1, Rgba.black())
+        }
+        let idx = self.app.window_index(wid) else {
+            return SoftwarePixels.new(1, 1, Rgba.black())
+        }
+        return self.app.windows[idx].capture_software_frame()
+    }
+
+    pub fn capture_png(self) -> List<u8> {
+        return self.capture_frame().encode_png()
+    }
+}
+
+@test
+fn test_headless_context_draw_click_and_keys() ! String {
+    var cx = TestAppContext.new(400.0f32, 300.0f32)
+    try cx.app.bind_key("up", "counter::Increment", some("Counter"))
+    _ = cx.open_window("Counter")
+    let btn = Element.div().id("inc").w_px(80.0f32).h_px(32.0f32).role(AccessibilityRole.Button).aria_label("+").on_click("inc", "1").text_child("+")
+    let root = Element.div().size_full().key_context("Counter").child(btn)
+    cx.draw(root)
+
+    let click_cmds = cx.simulate_click(Point.new(20.0f32, 16.0f32))
+    assert(click_cmds.len() == 1 and click_cmds[0].action_name == "inc")
+
+    let key_cmds = try cx.simulate_keystrokes("up up")
+    assert(key_cmds.len() == 2)
+    assert(key_cmds[0].action_name == "counter::Increment")
+
+    let png = cx.capture_png()
+    assert(png.len() > 32)
+}

@@ -1,0 +1,10 @@
+[package]
+name = "gpx_kit"
+version = "0.1.0"
+description = "Full GPUI.Calx Component Kit: 19 controls, KitTheme, Overlay, FocusScope, and 100k DataGrid"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }
+gpx_components = { path = "../gpx_components" }

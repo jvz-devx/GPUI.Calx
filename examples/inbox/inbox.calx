@@ -1,0 +1,116 @@
+/// Inbox example (ports examples/Inbox): message list, detail pane, starring, filter tabs, and context menu.
+import gpx.accessibility.{AccessibilityRole}
+import gpx.element.{Element, UiCommand}
+import gpx.ui.{heading, label, text, vstack}
+import gpx.view.{View, ViewCx}
+import gpx_desktop.{DesktopApp}
+import gpx_kit.{Kit, MenuItemSpec, TabItemSpec}
+import gpx_testing.{Loc, UiSession}
+
+pub struct MailMessage {
+    pub id: i32
+    pub sender: String
+    pub subject: String
+    pub body: String
+    pub starred: bool = false
+}
+
+pub struct InboxApp {
+    pub messages: List<MailMessage>
+    pub selected: usize = 0
+    pub active_tab: String
+}
+
+impl InboxApp {
+    pub fn new() -> InboxApp {
+        return InboxApp {
+            messages: [
+                MailMessage { id: 1, sender: String("Ada"), subject: String("Calx compiler release"), body: String("Build times dropped below 250ms."), starred: true },
+                MailMessage { id: 2, sender: String("Linus"), subject: String("Metal pipeline check"), body: String("Offscreen quad readback matched."), starred: false },
+            ],
+            selected: 0usize,
+            active_tab: String("all"),
+        }
+    }
+
+    pub fn toggle_star(mut self, index: usize) {
+        if index < self.messages.len() {
+            self.messages[index].starred = not self.messages[index].starred
+        }
+    }
+}
+
+impl View for InboxApp {
+    fn render(self, cx: mut ViewCx) -> Element {
+        let k = Kit.from_cx(cx)
+        var rows = List<String>()
+        for m in self.messages {
+            if self.active_tab == "starred" and not m.starred {
+                continue
+            }
+            let star = if m.starred { "★ " } else { "☆ " }
+            rows.push("{star}{m.sender}: {m.subject}")
+        }
+        let tabs: List<TabItemSpec> = [
+            TabItemSpec.of("all", "All"),
+            TabItemSpec.of("starred", "Starred"),
+        ]
+        let list_panel = k.tabs("inbox-tabs", tabs, self.active_tab, k.list_box("msg-list", rows).selected(self.selected).el())
+        let cur = self.messages[self.selected].copy()
+        let menu = k.menu("msg-menu", [
+            MenuItemSpec.of("reply", "Reply", "secondary-r"),
+            MenuItemSpec.of("archive", "Archive", "e"),
+        ])
+        let detail = vstack([
+            heading(cur.subject),
+            label("From: {cur.sender}"),
+            text(cur.body),
+            k.button(if cur.starred { "Unstar" } else { "Star" }).id("star-btn").on_click("inbox::ToggleStar").el(),
+            menu,
+        ]).gap_2().p_3()
+        return k.root(k.splitter("inbox-split", list_panel, detail).ratio(0.4).el())
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if cmd.is_action("inbox-tabs::select") {
+            self.active_tab = cmd.payload.copy()
+            cx.notify()
+        } else if cmd.is_action("msg-list::select") {
+            if let idx = cmd.payload_usize() {
+                if idx < self.messages.len() {
+                    self.selected = idx
+                    cx.notify()
+                }
+            }
+        } else if cmd.is_action("inbox::ToggleStar") {
+            let idx = self.selected
+            self.toggle_star(idx)
+            cx.notify()
+        } else if cmd.is_action("msg-menu::select") {
+            if cmd.payload == "archive" and self.messages.len() > 1 and self.selected < self.messages.len() {
+                _ = self.messages.remove(self.selected)
+                if self.selected >= self.messages.len() {
+                    self.selected = self.messages.len() - 1usize
+                }
+                cx.notify()
+            }
+        }
+    }
+}
+
+fn main() {
+    let res = DesktopApp.run(InboxApp.new(), "GPUI.Calx Inbox", 840.0, 520.0)
+    println("Inbox ran on {res.backend}: frames={res.frames_drawn}, primitives={res.primitives}")
+}
+
+@test
+fn test_inbox_starring_and_tabs() ! String {
+    var app = UiSession.mount(InboxApp.new(), 840.0, 520.0, "Inbox")
+    try app.expect_count(Loc.role(AccessibilityRole.ListItem), 2usize)
+    try app.click(Loc.tab("Starred"))
+    try app.expect_count(Loc.role(AccessibilityRole.ListItem), 1usize)
+    try app.click(Loc.tab("All"))
+    try app.click_button("Unstar")
+    try app.click(Loc.tab("Starred"))
+    try app.expect_count(Loc.role(AccessibilityRole.ListItem), 0usize)
+}

@@ -1,0 +1,843 @@
+/// Lightweight SVG vector parser and CPU rasterizer supporting viewBox, <rect>, <circle>, <ellipse>, <line>, <polygon>, <path>, fill colors, and Transformation.
+import std.math.{atan2, cos, sin}
+import std.text.utf8
+import color.{Rgba}
+import geometry.{Point, clamp_f32, max_f32, max_i32, min_f32, min_i32}
+import transformation.{Transformation}
+
+fn parse_f32_prefix(s: String, start: usize) -> (f32, usize)? {
+    let bytes = s.to_bytes()
+    var i = start
+    while i < bytes.len() and (bytes[i] == 32u8 or bytes[i] == 9u8 or bytes[i] == 10u8 or bytes[i] == 13u8 or bytes[i] == 44u8) {
+        i += 1usize
+    }
+    if i >= bytes.len() {
+        return none
+    }
+    var neg = false
+    if bytes[i] == 45u8 {
+        neg = true
+        i += 1usize
+    } else if bytes[i] == 43u8 {
+        i += 1usize
+    }
+    var int_part: f64 = 0.0
+    var frac_part: f64 = 0.0
+    var frac_div: f64 = 1.0
+    var seen_digit = false
+    while i < bytes.len() and bytes[i] >= 48u8 and bytes[i] <= 57u8 {
+        seen_digit = true
+        int_part = int_part * 10.0 + f64(bytes[i] - 48u8)
+        i += 1usize
+    }
+    if i < bytes.len() and bytes[i] == 46u8 {
+        i += 1usize
+        while i < bytes.len() and bytes[i] >= 48u8 and bytes[i] <= 57u8 {
+            seen_digit = true
+            frac_part = frac_part * 10.0 + f64(bytes[i] - 48u8)
+            frac_div *= 10.0
+            i += 1usize
+        }
+    }
+    if not seen_digit {
+        return none
+    }
+    var val = int_part + frac_part / frac_div
+    // Optional scientific notation exponent (e.g. 1e-5, 2.5E+3)
+    if i < bytes.len() and (bytes[i] == 101u8 or bytes[i] == 69u8) {
+        let saved_i = i
+        i += 1usize
+        var exp_neg = false
+        if i < bytes.len() and bytes[i] == 45u8 {
+            exp_neg = true
+            i += 1usize
+        } else if i < bytes.len() and bytes[i] == 43u8 {
+            i += 1usize
+        }
+        var exp_digits = false
+        var exp_val: i32 = 0
+        while i < bytes.len() and bytes[i] >= 48u8 and bytes[i] <= 57u8 {
+            exp_digits = true
+            if exp_val < 30 {
+                exp_val = exp_val * 10 + i32(bytes[i] - 48u8)
+            }
+            i += 1usize
+        }
+        if exp_digits {
+            var p10: f64 = 1.0
+            for _e in 0..exp_val { p10 *= 10.0 }
+            val = if exp_neg { val / p10 } else { val * p10 }
+        } else {
+            i = saved_i
+        }
+    }
+    return some((f32.nearest(if neg { -val } else { val }), i))
+}
+
+/// Parses a single SVG path arc flag (`0` or `1`) per W3C SVG path grammar (supports compact `0110` flags).
+fn parse_arc_flag_prefix(s: String, start: usize) -> (i32, usize)? {
+    let bytes = s.to_bytes()
+    var i = start
+    while i < bytes.len() and (bytes[i] == 32u8 or bytes[i] == 9u8 or bytes[i] == 10u8 or bytes[i] == 13u8 or bytes[i] == 44u8) {
+        i += 1usize
+    }
+    if i >= bytes.len() {
+        return none
+    }
+    if bytes[i] == 48u8 {
+        return some((0, i + 1usize))
+    }
+    if bytes[i] == 49u8 {
+        return some((1, i + 1usize))
+    }
+    return none
+}
+
+fn is_attr_boundary(b: u8) -> bool {
+    return b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8
+}
+
+fn find_attr_value(tag: String, name: String, quote: u8) -> String? {
+    let q_str = if quote == 34u8 { "\"" } else { "'" }
+    let needle = "{name}={q_str}"
+    let nlen = needle.len()
+    let tbytes = tag.to_bytes()
+    var search_from: usize = 0usize
+    while search_from + nlen <= tag.len() {
+        let slice = tag[search_from..tag.len()]
+        let rel = slice.find(needle) else { return none }
+        let pos = search_from + rel
+        if pos > 0usize and is_attr_boundary(tbytes[pos - 1usize]) {
+            let start = pos + nlen
+            let rest = tag[start..tag.len()]
+            if let end = rest.find(q_str) {
+                return some(rest[0..end])
+            }
+            return none
+        }
+        search_from = pos + 1usize
+    }
+    return none
+}
+
+fn parse_attr(tag: String, name: String) -> String? {
+    if let v = find_attr_value(tag, name, 34u8) {
+        return some(v)
+    }
+    return find_attr_value(tag, name, 39u8)
+}
+
+fn attr_f32(tag: String, name: String, default_v: f32) -> f32 {
+    if let raw = parse_attr(tag, name) {
+        if let parsed = parse_f32_prefix(raw, 0usize) {
+            return parsed.0
+        }
+    }
+    return default_v
+}
+
+fn hex_nibble(b: u8) -> u32? {
+    if b >= 48u8 and b <= 57u8 { return some(u32(b - 48u8)) }
+    if b >= 65u8 and b <= 70u8 { return some(u32(b - 55u8)) }
+    if b >= 97u8 and b <= 102u8 { return some(u32(b - 87u8)) }
+    return none
+}
+
+fn parse_svg_color(raw: String, fallback: Rgba) -> Rgba? {
+    let s = raw.trim().to_lower_root()
+    if s == "none" or s == "transparent" {
+        return none
+    }
+    if s == "currentcolor" or s.len() == 0 {
+        return some(fallback)
+    }
+    if s == "red" { return some(Rgba.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)) }
+    if s == "green" { return some(Rgba.new(0.0f32, 0.5f32, 0.0f32, 1.0f32)) }
+    if s == "lime" { return some(Rgba.new(0.0f32, 1.0f32, 0.0f32, 1.0f32)) }
+    if s == "blue" { return some(Rgba.new(0.0f32, 0.0f32, 1.0f32, 1.0f32)) }
+    if s == "white" { return some(Rgba.white()) }
+    if s == "black" { return some(Rgba.black()) }
+    if s.starts_with("#") {
+        let bytes = s.to_bytes()
+        if bytes.len() == 7 {
+            let r = ((hex_nibble(bytes[1]) ?? 0u32) << 4u32) | (hex_nibble(bytes[2]) ?? 0u32)
+            let g = ((hex_nibble(bytes[3]) ?? 0u32) << 4u32) | (hex_nibble(bytes[4]) ?? 0u32)
+            let b = ((hex_nibble(bytes[5]) ?? 0u32) << 4u32) | (hex_nibble(bytes[6]) ?? 0u32)
+            return some(Rgba.new(f32.nearest(r) / 255.0f32, f32.nearest(g) / 255.0f32, f32.nearest(b) / 255.0f32, 1.0f32))
+        }
+        if bytes.len() == 4 {
+            let r = (hex_nibble(bytes[1]) ?? 0u32) * 17u32
+            let g = (hex_nibble(bytes[2]) ?? 0u32) * 17u32
+            let b = (hex_nibble(bytes[3]) ?? 0u32) * 17u32
+            return some(Rgba.new(f32.nearest(r) / 255.0f32, f32.nearest(g) / 255.0f32, f32.nearest(b) / 255.0f32, 1.0f32))
+        }
+    }
+    return some(fallback)
+}
+
+fn blend_rgba_buf(buf: mut List<u8>, w: i32, h: i32, x: i32, y: i32, c: Rgba) {
+    if x < 0 or y < 0 or x >= w or y >= h or c.a <= 0.0f32 {
+        return
+    }
+    let idx = usize.wrap((y * w + x) * 4)
+    let sa = clamp_f32(c.a, 0.0f32, 1.0f32)
+    let da = f32(buf[idx + 3usize]) / 255.0f32
+    let out_a = sa + da * (1.0f32 - sa)
+    if out_a <= 1e-6f32 {
+        return
+    }
+    let dr = f32(buf[idx]) / 255.0f32
+    let dg = f32(buf[idx + 1usize]) / 255.0f32
+    let db = f32(buf[idx + 2usize]) / 255.0f32
+    let out_r = (c.r * sa + dr * da * (1.0f32 - sa)) / out_a
+    let out_g = (c.g * sa + dg * da * (1.0f32 - sa)) / out_a
+    let out_b = (c.b * sa + db * da * (1.0f32 - sa)) / out_a
+    buf[idx] = u8.wrap(i32.saturate(out_r * 255.0f32 + 0.5f32))
+    buf[idx + 1usize] = u8.wrap(i32.saturate(out_g * 255.0f32 + 0.5f32))
+    buf[idx + 2usize] = u8.wrap(i32.saturate(out_b * 255.0f32 + 0.5f32))
+    buf[idx + 3usize] = u8.wrap(i32.saturate(out_a * 255.0f32 + 0.5f32))
+}
+
+fn map_svg_pt(x: f32, y: f32, vx: f32, vy: f32, sx: f32, sy: f32, w: i32, h: i32, xform: Transformation) -> Point {
+    let lx = (x - vx) * sx
+    let ly = (y - vy) * sy
+    let cx = f32.nearest(w) * 0.5f32
+    let cy = f32.nearest(h) * 0.5f32
+    let m = xform.to_matrix(Point.new(cx, cy), 1.0f32)
+    return m.apply(Point.new(lx, ly))
+}
+
+fn point_in_poly(pts: List<Point>, fx: f32, fy: f32) -> bool {
+    let n = pts.len()
+    var inside = false
+    var j = n - 1usize
+    for i in 0usize..n {
+        let pi = pts[i]
+        let pj = pts[j]
+        if ((pi.y > fy) != (pj.y > fy)) and (fx < (pj.x - pi.x) * (fy - pi.y) / (pj.y - pi.y + 1e-6f32) + pi.x) {
+            inside = not inside
+        }
+        j = i
+    }
+    return inside
+}
+
+fn fill_compound_polygons(buf: mut List<u8>, w: i32, h: i32, subpaths: List<List<Point>>, color: Rgba) {
+    if subpaths.len() == 0 {
+        return
+    }
+    var has_any = false
+    var min_x = 0.0f32
+    var max_x = 0.0f32
+    var min_y = 0.0f32
+    var max_y = 0.0f32
+    for sp in subpaths {
+        if sp.len() < 3 { continue }
+        for p in sp {
+            if not has_any {
+                min_x = p.x; max_x = p.x; min_y = p.y; max_y = p.y
+                has_any = true
+            } else {
+                min_x = min_f32(min_x, p.x); max_x = max_f32(max_x, p.x)
+                min_y = min_f32(min_y, p.y); max_y = max_f32(max_y, p.y)
+            }
+        }
+    }
+    if not has_any { return }
+    let ix0 = max_i32(0, i32.saturate(min_x.floor()))
+    let iy0 = max_i32(0, i32.saturate(min_y.floor()))
+    let ix1 = min_i32(w, i32.saturate(max_x.ceil()))
+    let iy1 = min_i32(h, i32.saturate(max_y.ceil()))
+    // 2x2 supersampled even-odd compound polygon fill (supports donut/cutout holes)
+    for py in iy0..iy1 {
+        let fy0 = f32.nearest(py) + 0.25f32
+        let fy1 = f32.nearest(py) + 0.75f32
+        for px in ix0..ix1 {
+            let fx0 = f32.nearest(px) + 0.25f32
+            let fx1 = f32.nearest(px) + 0.75f32
+            var hits = 0
+            var in00 = false
+            var in10 = false
+            var in01 = false
+            var in11 = false
+            for sp in subpaths {
+                if sp.len() < 3 { continue }
+                if point_in_poly(sp, fx0, fy0) { in00 = not in00 }
+                if point_in_poly(sp, fx1, fy0) { in10 = not in10 }
+                if point_in_poly(sp, fx0, fy1) { in01 = not in01 }
+                if point_in_poly(sp, fx1, fy1) { in11 = not in11 }
+            }
+            if in00 { hits += 1 }
+            if in10 { hits += 1 }
+            if in01 { hits += 1 }
+            if in11 { hits += 1 }
+            if hits > 0 {
+                let cov = f32.nearest(hits) * 0.25f32
+                blend_rgba_buf(mut buf, w, h, px, py, color.opacity(cov))
+            }
+        }
+    }
+}
+
+fn fill_polygon(buf: mut List<u8>, w: i32, h: i32, pts: List<Point>, color: Rgba) {
+    if pts.len() < 3 {
+        return
+    }
+    var min_x = pts[0].x
+    var max_x = pts[0].x
+    var min_y = pts[0].y
+    var max_y = pts[0].y
+    for p in pts {
+        min_x = min_f32(min_x, p.x)
+        max_x = max_f32(max_x, p.x)
+        min_y = min_f32(min_y, p.y)
+        max_y = max_f32(max_y, p.y)
+    }
+    let ix0 = max_i32(0, i32.saturate(min_x.floor()))
+    let iy0 = max_i32(0, i32.saturate(min_y.floor()))
+    let ix1 = min_i32(w, i32.saturate(max_x.ceil()))
+    let iy1 = min_i32(h, i32.saturate(max_y.ceil()))
+    // 2x2 supersampled anti-aliased polygon fill
+    for py in iy0..iy1 {
+        let fy0 = f32.nearest(py) + 0.25f32
+        let fy1 = f32.nearest(py) + 0.75f32
+        for px in ix0..ix1 {
+            let fx0 = f32.nearest(px) + 0.25f32
+            let fx1 = f32.nearest(px) + 0.75f32
+            var hits = 0
+            if point_in_poly(pts, fx0, fy0) { hits += 1 }
+            if point_in_poly(pts, fx1, fy0) { hits += 1 }
+            if point_in_poly(pts, fx0, fy1) { hits += 1 }
+            if point_in_poly(pts, fx1, fy1) { hits += 1 }
+            if hits > 0 {
+                let cov = f32.nearest(hits) * 0.25f32
+                blend_rgba_buf(mut buf, w, h, px, py, color.opacity(cov))
+            }
+        }
+    }
+}
+
+fn stroke_polyline(buf: mut List<u8>, w: i32, h: i32, pts: List<Point>, closed: bool, half_w: f32, color: Rgba) {
+    if pts.len() < 2 { return }
+    for i in 0usize..(pts.len() - 1usize) {
+        stroke_segment(mut buf, w, h, pts[i], pts[i + 1usize], half_w, color)
+    }
+    if closed and pts.len() >= 3 {
+        stroke_segment(mut buf, w, h, pts[pts.len() - 1usize], pts[0], half_w, color)
+    }
+}
+
+fn stroke_segment(buf: mut List<u8>, w: i32, h: i32, a: Point, b: Point, half_w: f32, color: Rgba) {
+    let min_x = max_i32(0, i32.saturate((min_f32(a.x, b.x) - half_w - 1.0f32).floor()))
+    let max_x = min_i32(w, i32.saturate((max_f32(a.x, b.x) + half_w + 1.0f32).ceil()))
+    let min_y = max_i32(0, i32.saturate((min_f32(a.y, b.y) - half_w - 1.0f32).floor()))
+    let max_y = min_i32(h, i32.saturate((max_f32(a.y, b.y) + half_w + 1.0f32).ceil()))
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = max_f32(1e-6f32, dx * dx + dy * dy)
+    for py in min_y..max_y {
+        let fy = f32.nearest(py) + 0.5f32
+        for px in min_x..max_x {
+            let fx = f32.nearest(px) + 0.5f32
+            let t = clamp_f32(((fx - a.x) * dx + (fy - a.y) * dy) / len2, 0.0f32, 1.0f32)
+            let cx = a.x + dx * t
+            let cy = a.y + dy * t
+            let dist = ((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy)).sqrt()
+            let cov = clamp_f32(half_w + 0.5f32 - dist, 0.0f32, 1.0f32)
+            if cov > 0.0f32 {
+                blend_rgba_buf(mut buf, w, h, px, py, color.opacity(cov))
+            }
+        }
+    }
+}
+
+fn parse_and_paint_path_d(
+    buf: mut List<u8>,
+    w: i32,
+    h: i32,
+    d: String,
+    vx: f32,
+    vy: f32,
+    sx: f32,
+    sy: f32,
+    xform: Transformation,
+    fill_opt: Rgba?,
+    stroke_opt: Rgba?,
+    stroke_half_w: f32,
+) {
+    let bytes = d.to_bytes()
+    var i: usize = 0usize
+    var cmd: u8 = 0u8
+    var prev_cmd: u8 = 0u8
+    var cur_x = 0.0f32
+    var cur_y = 0.0f32
+    var start_x = 0.0f32
+    var start_y = 0.0f32
+    var last_ctrl_x = 0.0f32
+    var last_ctrl_y = 0.0f32
+    var poly = List<Point>()
+    var subpaths = List<List<Point>>()
+    var closed_flags = List<bool>()
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8 or b == 44u8 {
+            i += 1usize
+            continue
+        }
+        let is_alpha = (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8)
+        if is_alpha {
+            cmd = b
+            i += 1usize
+            if cmd == 90u8 or cmd == 122u8 { // Z / z
+                if poly.len() >= 2 {
+                    subpaths.push(poly.copy())
+                    closed_flags.push(true)
+                }
+                poly.clear()
+                cur_x = start_x
+                cur_y = start_y
+                prev_cmd = cmd
+                continue
+            }
+        }
+        if cmd == 77u8 or cmd == 109u8 { // M / m
+            let (x, ni1) = parse_f32_prefix(d, i) else { break }
+            let (y, ni2) = parse_f32_prefix(d, ni1) else { break }
+            i = ni2
+            if poly.len() >= 2 {
+                subpaths.push(poly.copy())
+                closed_flags.push(false)
+            }
+            poly.clear()
+            if cmd == 109u8 { cur_x += x; cur_y += y } else { cur_x = x; cur_y = y }
+            start_x = cur_x
+            start_y = cur_y
+            poly.push(map_svg_pt(cur_x, cur_y, vx, vy, sx, sy, w, h, xform))
+            prev_cmd = cmd
+            cmd = if cmd == 109u8 { 108u8 } else { 76u8 }
+        } else if cmd == 76u8 or cmd == 108u8 { // L / l
+            let (x, ni1) = parse_f32_prefix(d, i) else { break }
+            let (y, ni2) = parse_f32_prefix(d, ni1) else { break }
+            i = ni2
+            if cmd == 108u8 { cur_x += x; cur_y += y } else { cur_x = x; cur_y = y }
+            poly.push(map_svg_pt(cur_x, cur_y, vx, vy, sx, sy, w, h, xform))
+            prev_cmd = cmd
+        } else if cmd == 72u8 or cmd == 104u8 { // H / h
+            let (x, ni1) = parse_f32_prefix(d, i) else { break }
+            i = ni1
+            if cmd == 104u8 { cur_x += x } else { cur_x = x }
+            poly.push(map_svg_pt(cur_x, cur_y, vx, vy, sx, sy, w, h, xform))
+            prev_cmd = cmd
+        } else if cmd == 86u8 or cmd == 118u8 { // V / v
+            let (y, ni1) = parse_f32_prefix(d, i) else { break }
+            i = ni1
+            if cmd == 118u8 { cur_y += y } else { cur_y = y }
+            poly.push(map_svg_pt(cur_x, cur_y, vx, vy, sx, sy, w, h, xform))
+            prev_cmd = cmd
+        } else if cmd == 67u8 or cmd == 99u8 { // C / c (cubic Bezier)
+            let (x1, n1) = parse_f32_prefix(d, i) else { break }
+            let (y1, n2) = parse_f32_prefix(d, n1) else { break }
+            let (x2, n3) = parse_f32_prefix(d, n2) else { break }
+            let (y2, n4) = parse_f32_prefix(d, n3) else { break }
+            let (x3, n5) = parse_f32_prefix(d, n4) else { break }
+            let (y3, n6) = parse_f32_prefix(d, n5) else { break }
+            i = n6
+            let ax1 = if cmd == 99u8 { cur_x + x1 } else { x1 }
+            let ay1 = if cmd == 99u8 { cur_y + y1 } else { y1 }
+            let ax2 = if cmd == 99u8 { cur_x + x2 } else { x2 }
+            let ay2 = if cmd == 99u8 { cur_y + y2 } else { y2 }
+            let ax3 = if cmd == 99u8 { cur_x + x3 } else { x3 }
+            let ay3 = if cmd == 99u8 { cur_y + y3 } else { y3 }
+            let steps = 12
+            for s in 1..(steps + 1) {
+                let t = f32.nearest(s) / f32.nearest(steps)
+                let omt = 1.0f32 - t
+                let bx = omt * omt * omt * cur_x + 3.0f32 * omt * omt * t * ax1 + 3.0f32 * omt * t * t * ax2 + t * t * t * ax3
+                let by = omt * omt * omt * cur_y + 3.0f32 * omt * omt * t * ay1 + 3.0f32 * omt * t * t * ay2 + t * t * t * ay3
+                poly.push(map_svg_pt(bx, by, vx, vy, sx, sy, w, h, xform))
+            }
+            last_ctrl_x = ax2
+            last_ctrl_y = ay2
+            cur_x = ax3
+            cur_y = ay3
+            prev_cmd = cmd
+        } else if cmd == 83u8 or cmd == 115u8 { // S / s (smooth cubic Bezier)
+            let (x2, n1) = parse_f32_prefix(d, i) else { break }
+            let (y2, n2) = parse_f32_prefix(d, n1) else { break }
+            let (x3, n3) = parse_f32_prefix(d, n2) else { break }
+            let (y3, n4) = parse_f32_prefix(d, n3) else { break }
+            i = n4
+            let was_c = prev_cmd == 67u8 or prev_cmd == 99u8 or prev_cmd == 83u8 or prev_cmd == 115u8
+            let ax1 = if was_c { 2.0f32 * cur_x - last_ctrl_x } else { cur_x }
+            let ay1 = if was_c { 2.0f32 * cur_y - last_ctrl_y } else { cur_y }
+            let ax2 = if cmd == 115u8 { cur_x + x2 } else { x2 }
+            let ay2 = if cmd == 115u8 { cur_y + y2 } else { y2 }
+            let ax3 = if cmd == 115u8 { cur_x + x3 } else { x3 }
+            let ay3 = if cmd == 115u8 { cur_y + y3 } else { y3 }
+            let steps = 12
+            for s in 1..(steps + 1) {
+                let t = f32.nearest(s) / f32.nearest(steps)
+                let omt = 1.0f32 - t
+                let bx = omt * omt * omt * cur_x + 3.0f32 * omt * omt * t * ax1 + 3.0f32 * omt * t * t * ax2 + t * t * t * ax3
+                let by = omt * omt * omt * cur_y + 3.0f32 * omt * omt * t * ay1 + 3.0f32 * omt * t * t * ay2 + t * t * t * ay3
+                poly.push(map_svg_pt(bx, by, vx, vy, sx, sy, w, h, xform))
+            }
+            last_ctrl_x = ax2
+            last_ctrl_y = ay2
+            cur_x = ax3
+            cur_y = ay3
+            prev_cmd = cmd
+        } else if cmd == 81u8 or cmd == 113u8 { // Q / q (quadratic Bezier)
+            let (x1, n1) = parse_f32_prefix(d, i) else { break }
+            let (y1, n2) = parse_f32_prefix(d, n1) else { break }
+            let (x2, n3) = parse_f32_prefix(d, n2) else { break }
+            let (y2, n4) = parse_f32_prefix(d, n3) else { break }
+            i = n4
+            let ax1 = if cmd == 113u8 { cur_x + x1 } else { x1 }
+            let ay1 = if cmd == 113u8 { cur_y + y1 } else { y1 }
+            let ax2 = if cmd == 113u8 { cur_x + x2 } else { x2 }
+            let ay2 = if cmd == 113u8 { cur_y + y2 } else { y2 }
+            let steps = 10
+            for s in 1..(steps + 1) {
+                let t = f32.nearest(s) / f32.nearest(steps)
+                let omt = 1.0f32 - t
+                let bx = omt * omt * cur_x + 2.0f32 * omt * t * ax1 + t * t * ax2
+                let by = omt * omt * cur_y + 2.0f32 * omt * t * ay1 + t * t * ay2
+                poly.push(map_svg_pt(bx, by, vx, vy, sx, sy, w, h, xform))
+            }
+            last_ctrl_x = ax1
+            last_ctrl_y = ay1
+            cur_x = ax2
+            cur_y = ay2
+            prev_cmd = cmd
+        } else if cmd == 84u8 or cmd == 116u8 { // T / t (smooth quadratic Bezier)
+            let (x2, n1) = parse_f32_prefix(d, i) else { break }
+            let (y2, n2) = parse_f32_prefix(d, n1) else { break }
+            i = n2
+            let was_q = prev_cmd == 81u8 or prev_cmd == 113u8 or prev_cmd == 84u8 or prev_cmd == 116u8
+            let ax1 = if was_q { 2.0f32 * cur_x - last_ctrl_x } else { cur_x }
+            let ay1 = if was_q { 2.0f32 * cur_y - last_ctrl_y } else { cur_y }
+            let ax2 = if cmd == 116u8 { cur_x + x2 } else { x2 }
+            let ay2 = if cmd == 116u8 { cur_y + y2 } else { y2 }
+            let steps = 10
+            for s in 1..(steps + 1) {
+                let t = f32.nearest(s) / f32.nearest(steps)
+                let omt = 1.0f32 - t
+                let bx = omt * omt * cur_x + 2.0f32 * omt * t * ax1 + t * t * ax2
+                let by = omt * omt * cur_y + 2.0f32 * omt * t * ay1 + t * t * ay2
+                poly.push(map_svg_pt(bx, by, vx, vy, sx, sy, w, h, xform))
+            }
+            last_ctrl_x = ax1
+            last_ctrl_y = ay1
+            cur_x = ax2
+            cur_y = ay2
+            prev_cmd = cmd
+        } else if cmd == 65u8 or cmd == 97u8 { // A / a (exact W3C SVG 1.1 F.6.5/F.6.6 elliptical arc center parameterization)
+            let (raw_rx, n1) = parse_f32_prefix(d, i) else { break }
+            let (raw_ry, n2) = parse_f32_prefix(d, n1) else { break }
+            let (rot_deg, n3) = parse_f32_prefix(d, n2) else { break }
+            let (large_flag, n4) = parse_arc_flag_prefix(d, n3) else { break }
+            let (sweep_flag, n5) = parse_arc_flag_prefix(d, n4) else { break }
+            let (ex, n6) = parse_f32_prefix(d, n5) else { break }
+            let (ey, n7) = parse_f32_prefix(d, n6) else { break }
+            i = n7
+            let ax = if cmd == 97u8 { cur_x + ex } else { ex }
+            let ay = if cmd == 97u8 { cur_y + ey } else { ey }
+            var rx = f64(if raw_rx < 0.0f32 { -raw_rx } else { raw_rx })
+            var ry = f64(if raw_ry < 0.0f32 { -raw_ry } else { raw_ry })
+            if rx < 1e-6 or ry < 1e-6 or ((ax - cur_x).abs() < 1e-6f32 and (ay - cur_y).abs() < 1e-6f32) {
+                poly.push(map_svg_pt(ax, ay, vx, vy, sx, sy, w, h, xform))
+            } else {
+                let pi = 3.141592653589793
+                let phi = f64(rot_deg) * pi / 180.0
+                let cos_p = cos(phi)
+                let sin_p = sin(phi)
+                let dx2 = (f64(cur_x) - f64(ax)) * 0.5
+                let dy2 = (f64(cur_y) - f64(ay)) * 0.5
+                let x1p = cos_p * dx2 + sin_p * dy2
+                let y1p = -sin_p * dx2 + cos_p * dy2
+                let rx2_init = rx * rx
+                let ry2_init = ry * ry
+                let lam = (x1p * x1p) / rx2_init + (y1p * y1p) / ry2_init
+                if lam > 1.0 {
+                    let s_lam = lam.sqrt()
+                    rx *= s_lam
+                    ry *= s_lam
+                }
+                let rx2 = rx * rx
+                let ry2 = ry * ry
+                let x1p2 = x1p * x1p
+                let y1p2 = y1p * y1p
+                let denom = rx2 * y1p2 + ry2 * x1p2
+                let numer = rx2 * ry2 - denom
+                let ratio = if denom > 1e-12 and numer > 0.0 { numer / denom } else { 0.0 }
+                let sign = if large_flag == sweep_flag { -1.0 } else { 1.0 }
+                let coef = sign * ratio.sqrt()
+                let cxp = coef * (rx * y1p / ry)
+                let cyp = coef * (-ry * x1p / rx)
+                let cx = cos_p * cxp - sin_p * cyp + (f64(cur_x) + f64(ax)) * 0.5
+                let cy = sin_p * cxp + cos_p * cyp + (f64(cur_y) + f64(ay)) * 0.5
+                let ux = (x1p - cxp) / rx
+                let uy = (y1p - cyp) / ry
+                let vx_a = (-x1p - cxp) / rx
+                let vy_a = (-y1p - cyp) / ry
+                let theta1 = atan2(uy, ux)
+                var dtheta = atan2(ux * vy_a - uy * vx_a, ux * vx_a + uy * vy_a)
+                if sweep_flag == 0 and dtheta > 0.0 {
+                    dtheta -= 2.0 * pi
+                } else if sweep_flag != 0 and dtheta < 0.0 {
+                    dtheta += 2.0 * pi
+                }
+                let abs_dt = if dtheta < 0.0 { -dtheta } else { dtheta }
+                let raw_steps = i32.saturate((abs_dt / (pi / 12.0)).ceil())
+                let steps = if raw_steps < 8 { 8 } else if raw_steps > 96 { 96 } else { raw_steps }
+                for k in 1..(steps + 1) {
+                    let ang = theta1 + dtheta * (f64(k) / f64(steps))
+                    let ex_p = rx * cos(ang)
+                    let ey_p = ry * sin(ang)
+                    let px_svg = f32.nearest(cos_p * ex_p - sin_p * ey_p + cx)
+                    let py_svg = f32.nearest(sin_p * ex_p + cos_p * ey_p + cy)
+                    poly.push(map_svg_pt(px_svg, py_svg, vx, vy, sx, sy, w, h, xform))
+                }
+            }
+            cur_x = ax
+            cur_y = ay
+            prev_cmd = cmd
+        } else {
+            if let next_p = parse_f32_prefix(d, i) {
+                i = next_p.1
+            } else {
+                i += 1usize
+            }
+        }
+    }
+    if poly.len() >= 2 {
+        subpaths.push(poly.copy())
+        closed_flags.push(false)
+    }
+    if subpaths.len() > 0 {
+        if let fc = fill_opt {
+            fill_compound_polygons(mut buf, w, h, subpaths, fc)
+        }
+        if let sc = stroke_opt {
+            for si in 0usize..subpaths.len() {
+                stroke_polyline(mut buf, w, h, subpaths[si], closed_flags[si], stroke_half_w, sc)
+            }
+        }
+    }
+}
+
+/// Parses and rasterizes an SVG document into straight-alpha RGBA8 pixels (`width * height * 4`).
+pub fn rasterize_svg_rgba(bytes: List<u8>, width: i32, height: i32, tint: Rgba, xform: Transformation = Transformation()) -> List<u8> {
+    let w = if width > 0 { width } else { 1 }
+    let h = if height > 0 { height } else { 1 }
+    var out = List<u8>()
+    let total = usize.wrap(w * h * 4)
+    out.reserve(total)
+    for _k in 0usize..total { out.push(0u8) }
+    if bytes.len() == 0 {
+        return out
+    }
+    let src = utf8.decode_lossy_unicode(bytes, 0usize, bytes.len())
+
+    // Parse viewBox="vx vy vw vh" or width/height on <svg>
+    var vx = 0.0f32
+    var vy = 0.0f32
+    var vw = f32.nearest(w)
+    var vh = f32.nearest(h)
+    if let vb = parse_attr(src, "viewBox") {
+        if let p0 = parse_f32_prefix(vb, 0usize) {
+            if let p1 = parse_f32_prefix(vb, p0.1) {
+                if let p2 = parse_f32_prefix(vb, p1.1) {
+                    if let p3 = parse_f32_prefix(vb, p2.1) {
+                        vx = p0.0
+                        vy = p1.0
+                        vw = max_f32(1e-3f32, p2.0)
+                        vh = max_f32(1e-3f32, p3.0)
+                    }
+                }
+            }
+        }
+    }
+    let sx = f32.nearest(w) / vw
+    let sy = f32.nearest(h) / vh
+
+    // Walk every `<tag ...>` element in document order with `<g>` fill/stroke/opacity inheritance
+    var g_fill_stack: List<Rgba?> = [some(tint)]
+    var g_stroke_stack: List<Rgba?> = [none]
+    var g_sw_stack: List<f32> = [1.5f32]
+    var g_op_stack: List<f32> = [1.0f32]
+    let sbytes = src.to_bytes()
+    var pos: usize = 0usize
+    while pos < sbytes.len() {
+        if sbytes[pos] != 60u8 { // '<'
+            pos += 1usize
+            continue
+        }
+        var end = pos + 1usize
+        while end < sbytes.len() and sbytes[end] != 62u8 { // '>'
+            end += 1usize
+        }
+        if end >= sbytes.len() {
+            break
+        }
+        let tag = src[pos..(end + 1usize)]
+        pos = end + 1usize
+
+        if tag.starts_with("</g") or tag.starts_with("</svg") {
+            if g_fill_stack.len() > 1usize {
+                _ = g_fill_stack.pop()
+                _ = g_stroke_stack.pop()
+                _ = g_sw_stack.pop()
+                _ = g_op_stack.pop()
+            }
+            continue
+        }
+
+        let inh_fill = g_fill_stack[g_fill_stack.len() - 1usize]
+        let inh_stroke = g_stroke_stack[g_stroke_stack.len() - 1usize]
+        let inh_sw = g_sw_stack[g_sw_stack.len() - 1usize]
+        let inh_op = g_op_stack[g_op_stack.len() - 1usize]
+
+        let node_op = clamp_f32(attr_f32(tag, "opacity", 1.0f32), 0.0f32, 1.0f32) * inh_op
+        let fill_op = clamp_f32(attr_f32(tag, "fill-opacity", 1.0f32), 0.0f32, 1.0f32) * node_op
+        let stroke_op = clamp_f32(attr_f32(tag, "stroke-opacity", 1.0f32), 0.0f32, 1.0f32) * node_op
+
+        let raw_fill_opt = if let raw_f = parse_attr(tag, "fill") { parse_svg_color(raw_f, tint) } else { inh_fill }
+        let raw_stroke_opt = if let raw_s = parse_attr(tag, "stroke") { parse_svg_color(raw_s, tint) } else { inh_stroke }
+        let raw_sw = attr_f32(tag, "stroke-width", inh_sw)
+
+        if tag.starts_with("<svg") and (tag.len() < 5usize or is_attr_boundary(tag.byte_at(4)) or tag.byte_at(4) == 62u8) {
+            if not tag.ends_with("/>") {
+                g_fill_stack.push(raw_fill_opt)
+                g_stroke_stack.push(raw_stroke_opt)
+                g_sw_stack.push(raw_sw)
+                g_op_stack.push(node_op)
+            }
+            continue
+        }
+
+        if tag.starts_with("<g") and (tag.len() < 3usize or is_attr_boundary(tag.byte_at(2)) or tag.byte_at(2) == 62u8) {
+            if not tag.ends_with("/>") {
+                g_fill_stack.push(raw_fill_opt)
+                g_stroke_stack.push(raw_stroke_opt)
+                g_sw_stack.push(raw_sw)
+                g_op_stack.push(node_op)
+            }
+            continue
+        }
+
+        let fill_opt: Rgba? = if let c = raw_fill_opt { some(c.opacity(fill_op)) } else { none }
+        let stroke_opt: Rgba? = if let c = raw_stroke_opt { some(c.opacity(stroke_op)) } else { none }
+        let stroke_hw = max_f32(0.5f32, raw_sw * min_f32(sx, sy) * 0.5f32)
+
+        if tag.starts_with("<rect") {
+            let rx = attr_f32(tag, "x", 0.0f32)
+            let ry = attr_f32(tag, "y", 0.0f32)
+            let rw = attr_f32(tag, "width", vw)
+            let rh = attr_f32(tag, "height", vh)
+            let pts: List<Point> = [
+                map_svg_pt(rx, ry, vx, vy, sx, sy, w, h, xform),
+                map_svg_pt(rx + rw, ry, vx, vy, sx, sy, w, h, xform),
+                map_svg_pt(rx + rw, ry + rh, vx, vy, sx, sy, w, h, xform),
+                map_svg_pt(rx, ry + rh, vx, vy, sx, sy, w, h, xform),
+            ]
+            if let col = fill_opt { fill_polygon(mut out, w, h, pts, col) }
+            if let scol = stroke_opt { stroke_polyline(mut out, w, h, pts, true, stroke_hw, scol) }
+        } else if tag.starts_with("<circle") or tag.starts_with("<ellipse") {
+            let cx = attr_f32(tag, "cx", vx + vw * 0.5f32)
+            let cy = attr_f32(tag, "cy", vy + vh * 0.5f32)
+            let rx_v = if tag.starts_with("<circle") { attr_f32(tag, "r", min_f32(vw, vh) * 0.45f32) } else { attr_f32(tag, "rx", vw * 0.45f32) }
+            let ry_v = if tag.starts_with("<circle") { rx_v } else { attr_f32(tag, "ry", vh * 0.45f32) }
+            var pts = List<Point>()
+            let steps = 28
+            for k in 0..steps {
+                let ang = f64(k) * 6.283185307179586 / f64(steps)
+                pts.push(map_svg_pt(cx + f32.nearest(cos(ang)) * rx_v, cy + f32.nearest(sin(ang)) * ry_v, vx, vy, sx, sy, w, h, xform))
+            }
+            if let col = fill_opt { fill_polygon(mut out, w, h, pts, col) }
+            if let scol = stroke_opt { stroke_polyline(mut out, w, h, pts, true, stroke_hw, scol) }
+        } else if tag.starts_with("<polygon") or tag.starts_with("<polyline") {
+            let closed = tag.starts_with("<polygon")
+            if let raw_pts = parse_attr(tag, "points") {
+                var pts = List<Point>()
+                var pi: usize = 0usize
+                loop {
+                    let (px, n1) = parse_f32_prefix(raw_pts, pi) else { break }
+                    let (py, n2) = parse_f32_prefix(raw_pts, n1) else { break }
+                    pi = n2
+                    pts.push(map_svg_pt(px, py, vx, vy, sx, sy, w, h, xform))
+                }
+                if closed {
+                    if let col = fill_opt { fill_polygon(mut out, w, h, pts, col) }
+                }
+                if let scol = stroke_opt { stroke_polyline(mut out, w, h, pts, closed, stroke_hw, scol) }
+            }
+        } else if tag.starts_with("<line") {
+            let line_col = stroke_opt ?? some(tint)
+            if let col = line_col {
+                let p0 = map_svg_pt(attr_f32(tag, "x1", 0.0f32), attr_f32(tag, "y1", 0.0f32), vx, vy, sx, sy, w, h, xform)
+                let p1 = map_svg_pt(attr_f32(tag, "x2", vw), attr_f32(tag, "y2", vh), vx, vy, sx, sy, w, h, xform)
+                stroke_segment(mut out, w, h, p0, p1, stroke_hw, col)
+            }
+        } else if tag.starts_with("<path") {
+            if let d = parse_attr(tag, "d") {
+                parse_and_paint_path_d(mut out, w, h, d, vx, vy, sx, sy, xform, fill_opt, stroke_opt, stroke_hw)
+            }
+        }
+    }
+    return out
+}
+
+@test
+fn test_svg_parser_and_rasterizer() {
+    // Triangle path inside 24x24 viewBox: top center (12, 2), bottom-right (22, 22), bottom-left (2, 22)
+    let tri_svg = "<svg viewBox=\"0 0 24 24\"><path d=\"M 12 2 L 22 22 L 2 22 Z\" fill=\"#00ff00\"/></svg>"
+    let px = rasterize_svg_rgba(tri_svg.to_bytes(), 24, 24, Rgba.white())
+    // Top-left corner (1, 1) must be transparent; lower center (12, 18) must be green!
+    let corner_a = px[usize.wrap((1 * 24 + 1) * 4 + 3)]
+    let center_g = px[usize.wrap((18 * 24 + 12) * 4 + 1)]
+    let center_r = px[usize.wrap((18 * 24 + 12) * 4)]
+    assert(corner_a == 0u8)
+    assert(center_g > 240u8 and center_r < 10u8)
+
+    // Attribute word-boundary check: rx="4" must NOT match x, stroke-width="2" must NOT match width!
+    let attr_tag = "<rect rx=\"4\" x=\"10\" stroke-width=\"2\" width=\"12\" height=\"12\"/>"
+    assert(attr_f32(attr_tag, "x", 0.0f32) == 10.0f32)
+    assert(attr_f32(attr_tag, "width", 0.0f32) == 12.0f32)
+
+    // Cubic Bezier C path test (curved arch filling center)
+    let curve_svg = "<svg viewBox=\"0 0 24 24\"><path d=\"M 2 22 C 2 2 22 2 22 22 Z\" fill=\"#ff0000\"/></svg>"
+    let cpx = rasterize_svg_rgba(curve_svg.to_bytes(), 24, 24, Rgba.white())
+    assert(cpx[usize.wrap((16 * 24 + 12) * 4)] > 240u8)
+    assert(cpx[usize.wrap((1 * 24 + 1) * 4 + 3)] == 0u8)
+
+    // Scientific notation, <g> inheritance, opacity, and <polyline>
+    let sci = parse_f32_prefix("1.5e-2", 0usize)!
+    assert((sci.0 - 0.015f32).abs() < 0.0001f32)
+    let grp_svg = "<svg viewBox=\"0 0 24 24\"><g fill=\"#0000ff\" opacity=\"0.5\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\"/></g><polyline points=\"2,20 22,20\" stroke=\"#ff0000\" stroke-width=\"2\"/></svg>"
+    let gpx = rasterize_svg_rgba(grp_svg.to_bytes(), 24, 24, Rgba.white())
+    let rect_b = gpx[usize.wrap((12 * 24 + 12) * 4 + 2)]
+    let rect_a = gpx[usize.wrap((12 * 24 + 12) * 4 + 3)]
+    assert(rect_b > 240u8 and rect_a >= 115u8 and rect_a <= 140u8)
+    assert(gpx[usize.wrap((20 * 24 + 12) * 4)] > 200u8)
+
+    // Root <svg fill="none" stroke="#00ff00" stroke-width="2"> inheritance (Lucide/Feather icon pattern): center transparent, stroke green!
+    let icon_svg = "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#00ff00\" stroke-width=\"2\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\"/></svg>"
+    let ipx = rasterize_svg_rgba(icon_svg.to_bytes(), 24, 24, Rgba.white())
+    assert(ipx[usize.wrap((12 * 24 + 12) * 4 + 3)] == 0u8)
+    assert(ipx[usize.wrap((4 * 24 + 12) * 4 + 1)] > 200u8)
+
+    // Compound path donut hole (even-odd rule): outer rim filled red, inner hole transparent!
+    let donut_svg = "<svg viewBox=\"0 0 24 24\"><path d=\"M 2 2 H 22 V 22 H 2 Z M 8 8 H 16 V 16 H 8 Z\" fill=\"#ff0000\"/></svg>"
+    let dpx = rasterize_svg_rgba(donut_svg.to_bytes(), 24, 24, Rgba.white())
+    assert(dpx[usize.wrap((12 * 24 + 4) * 4)] > 240u8)
+    assert(dpx[usize.wrap((12 * 24 + 12) * 4 + 3)] == 0u8)
+
+    // Real W3C SVG 1.1 elliptical arc with compact flags (`01` without spaces): upper semicircle of radius 8 centered at (12, 14)
+    let arc_svg = "<svg viewBox=\"0 0 24 24\"><path d=\"M 4 14 A 8 8 0 0120 14 Z\" fill=\"#00ff00\"/></svg>"
+    let apx = rasterize_svg_rgba(arc_svg.to_bytes(), 24, 24, Rgba.white())
+    // Inside upper semicircle at (12, 9) -> solid green; outside at (12, 2) -> transparent!
+    assert(apx[usize.wrap((9 * 24 + 12) * 4 + 1)] > 240u8)
+    assert(apx[usize.wrap((2 * 24 + 12) * 4 + 3)] == 0u8)
+}

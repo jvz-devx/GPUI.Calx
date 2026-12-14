@@ -1,0 +1,48 @@
+# Public API snapshot for gpx_renderer_wgpu
+
+## cross_host.calx
+pub fn ax_role_key(role: AccessibilityRole) -> String
+pub fn build_cross_ax_nodes(tree: AccessibilityTree) -> (List<CrossAxNodeInput>, u64)
+pub fn build_cross_accesskit_summary(tree: AccessibilityTree) -> String
+pub struct CrossTextSystem
+pub fn create() -> CrossTextSystem
+pub fn font_face_count(self) -> u32
+pub fn list_font_families(self, max_count: u32 = 32u32) -> List<String>
+pub struct CrossDesktopHost<V: View>
+pub fn open(
+pub fn open_with_cx(
+pub fn open_with_renderer(
+pub fn draw_wgpu_frame(mut self, clear: Rgba? = none) -> SoftwarePixels ! String
+pub fn accesskit_summary(self) -> String
+pub fn run_live_window(self: own CrossDesktopHost<V>, title: String, max_frames: u32 = 0u32, visible: bool = true) -> CrossWindowRunSummary ! String
+
+## gpx_renderer_wgpu.calx
+pub enum WgpuBackendChoice: u8
+pub fn parse(text: String) -> WgpuBackendChoice
+pub fn name(self) -> String
+pub struct WgpuFrameTiming
+pub struct WgpuDamageTracker
+pub fn new() -> WgpuDamageTracker
+pub fn mark_rect(mut self, r: Bounds)
+pub fn mark_full(mut self)
+pub fn merged_damage(self, surface_bounds: Bounds) -> Bounds
+pub fn reset_after_present(mut self)
+pub struct WgpuOcclusionState
+pub fn set_visible(mut self, visible: bool) -> bool
+pub fn should_skip_present(mut self) -> bool
+pub struct WgpuProbeResult
+pub fn probe_wgpu_native(custom_path: String? = none) -> WgpuProbeResult
+pub fn pack_scene_for_wgpu(scene: Scene, width: i32, height: i32, clear: Rgba? = none) -> WgpuFrameInput
+pub struct WgpuRenderer
+pub fn new(backend: WgpuBackendChoice = WgpuBackendChoice.Auto) -> WgpuRenderer
+pub fn share_engine(self) -> WgpuEngine?
+pub fn resize(mut self, width: i32, height: i32)
+pub fn renderer_info(self) -> RendererInfo
+pub fn upload_atlas(mut self, atlas: mut SoftwareAtlas)
+pub fn upload_surface(mut self, surface_id: u64, generation: u64, pixels: SoftwarePixels)
+pub fn upload_scene_surfaces(mut self, scene: Scene, surfaces: Map<u64, SoftwarePixels>)
+pub fn remove_surface(mut self, surface_id: u64)
+pub fn plan_frame_present(mut self, scene: Scene) -> bool
+pub fn render_scene_offscreen(
+pub fn try_submit_scene(mut self, scene: Scene) -> bool ! String
+pub fn select_renderer_request(env_override: String, default_req: DesktopRendererRequest) -> DesktopRendererRequest

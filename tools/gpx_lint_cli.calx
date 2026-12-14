@@ -1,0 +1,39 @@
+/// CLI runner for `gpx_lint` (checks one or more `.calx` files against GPX analyzer & architecture rules).
+import std.env.{args}
+import std.fs
+import gpx_lint.{LintSeverity, lint_source}
+
+fn main() {
+    let argv = args()
+    if argv.len() == 0 {
+        println("Usage: gpx_lint_cli <file.calx> [...]")
+        return
+    }
+    var errors: usize = 0
+    var warnings: usize = 0
+    for path in argv {
+        match fs.read_text(path) {
+            ok(src_opt) => {
+                if let src = src_opt {
+                    let diags = lint_source(path, src)
+                    for d in diags {
+                        let sev = if d.severity == LintSeverity.Error { "error" } else { "warning" }
+                        println("{d.file}:{d.line}: {sev}[{d.rule_id}]: {d.message}")
+                        if d.severity == LintSeverity.Error { errors += 1 } else { warnings += 1 }
+                    }
+                } else {
+                    eprintln("gpx_lint: file not found: {path}")
+                    errors += 1
+                }
+            },
+            err(e) => {
+                eprintln("gpx_lint: could not read {path}: {e}")
+                errors += 1
+            },
+        }
+    }
+    println("gpx_lint: {errors} error(s), {warnings} warning(s)")
+    if errors > 0 {
+        panic("gpx_lint found errors")
+    }
+}

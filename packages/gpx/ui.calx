@@ -1,0 +1,80 @@
+/// Ergonomic shorthand element constructors (`div()`, `row()`, `col()`, `vstack([...])`, `hstack([...])`, `grid()`, `text()`, `spacer()`, `px()`, `pct()`, `fr()`).
+import color.{Rgba}
+import element.{Element}
+import grid.{GridTrack, Length}
+
+pub fn div() -> Element {
+    return Element.div()
+}
+
+pub fn row() -> Element {
+    return Element.div().flex_row()
+}
+
+pub fn col() -> Element {
+    return Element.div().flex_col()
+}
+
+/// Vertical flex stack initialized directly with a `[ ... ]` child list.
+pub fn vstack(children: own List<Element>) -> Element {
+    return Element.div().flex_col().items(children)
+}
+
+/// Horizontal flex stack initialized directly with a `[ ... ]` child list.
+pub fn hstack(children: own List<Element>) -> Element {
+    return Element.div().flex_row().items(children)
+}
+
+pub fn stack() -> Element {
+    return Element.div().relative()
+}
+
+pub fn grid(cols: String) -> Element {
+    return Element.div().grid_cols(cols)
+}
+
+pub fn text(content: String) -> Element {
+    return Element.text(content)
+}
+
+pub fn heading(content: String) -> Element {
+    return Element.div().text_lg().font_bold().text_child(content)
+}
+
+pub fn label(content: String) -> Element {
+    return Element.div().text_sm().text_child(content)
+}
+
+pub fn spacer() -> Element {
+    return Element.div().flex_1()
+}
+
+pub fn px(v: f64) -> Length {
+    return Length.Px(f32.nearest(v))
+}
+
+pub fn pct(v: f64) -> Length {
+    return Length.Fraction(f32.nearest(v / 100.0))
+}
+
+pub fn fr(v: f64) -> GridTrack {
+    return GridTrack.fr(f32.nearest(v))
+}
+
+pub fn swatch(color: Rgba, size_px: f64 = 16.0) -> Element {
+    return Element.div().size(size_px).bg(color).rounded_sm()
+}
+
+@test
+fn test_ui_shorthands() {
+    let tree = vstack([
+        heading("GPUI.Calx"),
+        hstack([
+            label("Ready"),
+            spacer(),
+            text("v0.1"),
+        ]).gap_2(),
+    ]).id("demo").center().gap_2()
+    assert(tree.children.len() == 2)
+    assert(tree.children[1].children.len() == 3)
+}

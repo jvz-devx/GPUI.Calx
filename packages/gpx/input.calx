@@ -1,0 +1,302 @@
+/// Input events, Hitbox, DispatchTree, IME InputHandler interface, and InputRecording.
+import geometry.{Bounds, Point}
+import keymap.{KeyContext, Keystroke, Modifiers}
+
+pub enum MouseButton: i32 {
+    Left = 0
+    Right = 1
+    Middle = 2
+    NavigateBack = 3
+    NavigateForward = 4
+}
+
+pub enum TouchPhase: i32 {
+    Started = 0
+    Moved = 1
+    Ended = 2
+}
+
+pub enum DispatchPhase: u8 {
+    Capture = 0
+    Bubble = 1
+}
+
+pub struct MouseDownEvent {
+    pub button: MouseButton = MouseButton.Left
+    pub position: Point = Point()
+    pub modifiers: Modifiers = Modifiers()
+    pub click_count: i32 = 1
+    pub first_mouse: bool = false
+}
+
+pub struct MouseUpEvent {
+    pub button: MouseButton = MouseButton.Left
+    pub position: Point = Point()
+    pub modifiers: Modifiers = Modifiers()
+    pub click_count: i32 = 1
+}
+
+pub struct MouseMoveEvent {
+    pub position: Point = Point()
+    pub pressed_button: MouseButton? = none
+    pub modifiers: Modifiers = Modifiers()
+}
+
+pub struct MouseExitEvent {
+    pub position: Point = Point()
+    pub pressed_button: MouseButton? = none
+    pub modifiers: Modifiers = Modifiers()
+}
+
+pub struct ClickEvent {
+    pub position: Point = Point()
+    pub modifiers: Modifiers = Modifiers()
+    pub click_count: i32 = 1
+    pub is_keyboard: bool = false
+}
+
+pub struct ScrollWheelEvent {
+    pub position: Point = Point()
+    pub delta: Point = Point()
+    pub precise: bool = true
+    pub modifiers: Modifiers = Modifiers()
+    pub phase: TouchPhase = TouchPhase.Moved
+}
+
+pub struct KeyDownEvent {
+    pub keystroke: Keystroke
+    pub is_held: bool = false
+}
+
+pub struct KeyUpEvent {
+    pub keystroke: Keystroke
+}
+
+pub struct ModifiersChangedEvent {
+    pub modifiers: Modifiers = Modifiers()
+}
+
+pub enum FileDropEvent {
+    Entered { position: Point, paths: List<String> }
+    Pending { position: Point }
+    Submit { position: Point, paths: List<String> }
+    Exited
+}
+
+pub struct PressureEvent {
+    pub position: Point = Point()
+    pub pressure: f32 = 0.0f32
+    pub stage: i32 = 0
+    pub modifiers: Modifiers = Modifiers()
+}
+
+pub struct MagnifyEvent {
+    pub position: Point = Point()
+    pub delta: f32 = 0.0f32
+    pub phase: TouchPhase = TouchPhase.Moved
+    pub modifiers: Modifiers = Modifiers()
+}
+
+pub enum PlatformInput {
+    MouseDown(MouseDownEvent)
+    MouseUp(MouseUpEvent)
+    MouseMove(MouseMoveEvent)
+    MouseExit(MouseExitEvent)
+    ScrollWheel(ScrollWheelEvent)
+    KeyDown(KeyDownEvent)
+    KeyUp(KeyUpEvent)
+    ModifiersChanged(ModifiersChangedEvent)
+    FileDrop(FileDropEvent)
+    Pressure(PressureEvent)
+    Magnify(MagnifyEvent)
+}
+
+pub enum HitboxBehavior: u8 {
+    Normal = 0
+    BlockMouse = 1
+    BlockMouseExceptScroll = 2
+}
+
+pub struct HitboxId {
+    pub id: u64 = 0u64
+}
+
+pub struct Hitbox {
+    pub id: HitboxId = HitboxId()
+    pub bounds: Bounds = Bounds()
+    pub behavior: HitboxBehavior = HitboxBehavior.Normal
+}
+
+impl Hitbox {
+    pub fn contains(self, p: Point) -> bool {
+        return self.bounds.contains(p)
+    }
+}
+
+pub struct DispatchNodeId {
+    pub id: usize = 0
+}
+
+pub struct DispatchNode {
+    pub id: DispatchNodeId
+    pub parent: DispatchNodeId? = none
+    pub key_context: KeyContext? = none
+    pub focus_id: u64? = none
+    pub action_names: List<String>
+}
+
+pub struct DispatchTree {
+    pub nodes: List<DispatchNode>
+    stack: List<DispatchNodeId>
+    pub focus_nodes: Map<u64, DispatchNodeId>
+}
+
+impl DispatchTree {
+    pub fn new() -> DispatchTree {
+        return DispatchTree {
+            nodes: List<DispatchNode>(),
+            stack: List<DispatchNodeId>(),
+            focus_nodes: Map<u64, DispatchNodeId>(),
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.nodes.clear()
+        self.stack.clear()
+        self.focus_nodes.clear()
+    }
+
+    pub fn push_node(mut self, key_context: own KeyContext?, focus_id: u64?) -> DispatchNodeId {
+        let parent: DispatchNodeId? = if self.stack.len() > 0 { some(self.stack[self.stack.len() - 1]) } else { none }
+        let nid = DispatchNodeId { id: self.nodes.len() }
+        self.nodes.push(DispatchNode {
+            id: nid,
+            parent,
+            key_context,
+            focus_id,
+            action_names: List<String>(),
+        })
+        if let fid = focus_id {
+            self.focus_nodes.insert(fid, nid)
+        }
+        self.stack.push(nid)
+        return nid
+    }
+
+    /// Inserts a dispatch node with an explicit parent (used when replaying cached view subtrees without flattening siblings).
+    pub fn insert_node_with_parent(mut self, parent: DispatchNodeId?, key_context: own KeyContext?, focus_id: u64?, action_names: own List<String>) -> DispatchNodeId {
+        let nid = DispatchNodeId { id: self.nodes.len() }
+        self.nodes.push(DispatchNode {
+            id: nid,
+            parent,
+            key_context,
+            focus_id,
+            action_names,
+        })
+        if let fid = focus_id {
+            self.focus_nodes.insert(fid, nid)
+        }
+        return nid
+    }
+
+    pub fn pop_node(mut self) {
+        if self.stack.len() > 0 {
+            _ = self.stack.pop()
+        }
+    }
+
+    pub fn current_node(self) -> DispatchNodeId? {
+        if self.stack.len() == 0 {
+            return none
+        }
+        return some(self.stack[self.stack.len() - 1])
+    }
+
+    pub fn register_action(mut self, action_name: String) {
+        if let cur = self.current_node() {
+            self.nodes[cur.id].action_names.push(action_name.copy())
+        }
+    }
+
+    /// Returns the dispatch path from root down to `target` (root first, target last).
+    pub fn dispatch_path(self, target: DispatchNodeId) -> List<DispatchNodeId> {
+        var rev = List<DispatchNodeId>()
+        var cur: DispatchNodeId? = some(target)
+        while let nid = cur {
+            rev.push(nid)
+            cur = self.nodes[nid.id].parent
+        }
+        var out = List<DispatchNodeId>()
+        var i = rev.len()
+        while i > 0 {
+            i -= 1
+            out.push(rev[i])
+        }
+        return out
+    }
+
+    pub fn context_stack(self, target: DispatchNodeId) -> List<KeyContext> {
+        let path = self.dispatch_path(target)
+        var out = List<KeyContext>()
+        for nid in path {
+            if let ctx = self.nodes[nid.id].key_context {
+                out.push(ctx.copy())
+            }
+        }
+        return out
+    }
+
+    pub fn node_for_focus(self, focus_id: u64) -> DispatchNodeId? {
+        return self.focus_nodes.get(focus_id)
+    }
+
+    pub fn is_descendant_focus(self, ancestor_focus: u64, focused: u64) -> bool {
+        let target = self.focus_nodes.get(focused) else {
+            return false
+        }
+        for nid in self.dispatch_path(target) {
+            if self.nodes[nid.id].focus_id == some(ancestor_focus) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+pub struct InputRecordEntry {
+    pub timestamp_ns: i64
+    pub event: PlatformInput
+}
+
+pub struct InputRecording {
+    pub entries: List<InputRecordEntry>
+}
+
+impl InputRecording {
+    pub fn new() -> InputRecording {
+        return InputRecording { entries: List<InputRecordEntry>() }
+    }
+
+    pub fn record(mut self, timestamp_ns: i64, event: own PlatformInput) {
+        self.entries.push(InputRecordEntry { timestamp_ns, event })
+    }
+
+    pub fn len(self) -> usize {
+        return self.entries.len()
+    }
+}
+
+@test
+fn test_dispatch_tree_context_stack() {
+    var tree = DispatchTree.new()
+    let root = tree.push_node(some(KeyContext.from_name("Workspace")), some(1u64))
+    let child = tree.push_node(some(KeyContext.from_name("Editor")), some(2u64))
+    tree.register_action("editor::Save")
+    tree.pop_node()
+    tree.pop_node()
+    let stack = tree.context_stack(child)
+    assert(stack.len() == 2)
+    assert(tree.is_descendant_focus(1u64, 2u64))
+    assert(not tree.is_descendant_focus(2u64, 1u64))
+    assert(tree.dispatch_path(child)[0] == root)
+}

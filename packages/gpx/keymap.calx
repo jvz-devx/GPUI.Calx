@@ -1,0 +1,475 @@
+/// Keystroke parser, KeyContext predicate evaluator, KeyBinding, Unbind, Keymap, and JSON KeymapFile.
+import std.json
+
+pub struct Modifiers {
+    pub control: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub platform: bool = false
+    pub function: bool = false
+}
+
+impl Modifiers {
+    pub fn empty() -> Modifiers {
+        return Modifiers()
+    }
+
+    pub fn from_bits(bits: u32) -> Modifiers {
+        return Modifiers {
+            control: (bits & 1u32) != 0u32,
+            alt: (bits & 2u32) != 0u32,
+            shift: (bits & 4u32) != 0u32,
+            platform: (bits & 8u32) != 0u32,
+            function: (bits & 16u32) != 0u32,
+        }
+    }
+
+    pub fn to_bits(self) -> u32 {
+        var b = 0u32
+        if self.control { b = b | 1u32 }
+        if self.alt { b = b | 2u32 }
+        if self.shift { b = b | 4u32 }
+        if self.platform { b = b | 8u32 }
+        if self.function { b = b | 16u32 }
+        return b
+    }
+
+    pub fn is_empty(self) -> bool {
+        return not self.control and not self.alt and not self.shift and not self.platform and not self.function
+    }
+}
+
+pub struct Keystroke {
+    pub modifiers: Modifiers = Modifiers()
+    pub key: String
+    pub key_char: String? = none
+}
+
+impl Keystroke {
+    pub fn new(key: String, modifiers: Modifiers = Modifiers()) -> Keystroke {
+        return Keystroke { modifiers, key: key.copy(), key_char: none }
+    }
+
+    pub fn matches_binding(self, binding: Keystroke) -> bool {
+        return self.key.to_lower_root() == binding.key.to_lower_root() and self.modifiers == binding.modifiers
+    }
+
+    pub fn format(self) -> String {
+        var out = String()
+        if self.modifiers.control { out.push_str("ctrl-") }
+        if self.modifiers.alt { out.push_str("alt-") }
+        if self.modifiers.shift { out.push_str("shift-") }
+        if self.modifiers.platform { out.push_str("cmd-") }
+        if self.modifiers.function { out.push_str("fn-") }
+        out.push_str(self.key)
+        return out
+    }
+}
+
+/// Parses a single keystroke such as `"cmd-shift-z"`, `"secondary-s"`, `"up"`, `"ctrl-k"`.
+pub fn parse_keystroke(spec: String, is_macos: bool = true) -> Keystroke ! String {
+    let trimmed = spec.trim()
+    if trimmed.len() == 0 {
+        fail "empty keystroke"
+    }
+    var mods = Modifiers.empty()
+    let parts = trimmed.split("-")
+    if parts.len() == 0 {
+        fail "empty keystroke"
+    }
+    var key = String()
+    for i in 0usize..parts.len() {
+        let p = parts[i].to_lower_root()
+        if i + 1 < parts.len() {
+            if p == "ctrl" or p == "control" {
+                mods.control = true
+            } else if p == "alt" or p == "opt" or p == "option" {
+                mods.alt = true
+            } else if p == "shift" {
+                mods.shift = true
+            } else if p == "cmd" or p == "super" or p == "meta" or p == "win" {
+                mods.platform = true
+            } else if p == "secondary" {
+                if is_macos { mods.platform = true } else { mods.control = true }
+            } else if p == "fn" {
+                mods.function = true
+            } else {
+                fail "unknown keystroke modifier '{p}' in '{spec}'"
+            }
+        } else {
+            key = p
+        }
+    }
+    if key.len() == 0 {
+        // Handle trailing '-' as the minus key (e.g. "cmd--").
+        if trimmed.ends_with("-") {
+            key = String("-")
+        } else {
+            fail "missing key name in '{spec}'"
+        }
+    }
+    return Keystroke { modifiers: mods, key, key_char: none }
+}
+
+/// Parses a space-separated keystroke sequence such as `"g g"` or `"ctrl-k ctrl-s"`.
+pub fn parse_keystrokes(spec: String, is_macos: bool = true) -> List<Keystroke> ! String {
+    var out = List<Keystroke>()
+    for part in spec.split(" ") {
+        let t = part.trim()
+        if t.len() == 0 {
+            continue
+        }
+        out.push(try parse_keystroke(t, is_macos))
+    }
+    if out.len() == 0 {
+        fail "empty keystroke sequence"
+    }
+    return out
+}
+
+pub struct KeyContext {
+    pub entries: Map<String, String>
+}
+
+impl KeyContext {
+    pub fn empty() -> KeyContext {
+        return KeyContext { entries: Map<String, String>() }
+    }
+
+    pub fn from_name(name: String) -> KeyContext {
+        var ctx = KeyContext.empty()
+        ctx.add(name)
+        return ctx
+    }
+
+    pub fn add(mut self, identifier: String) {
+        self.entries.insert(identifier.copy(), String("true"))
+    }
+
+    pub fn set(mut self, key: String, value: String) {
+        self.entries.insert(key.copy(), value.copy())
+    }
+
+    pub fn contains(self, key: String) -> bool {
+        return self.entries.contains(key)
+    }
+
+    pub fn value_of(self, key: String) -> String? {
+        if let v = self.entries.find(key) {
+            return some(v.copy())
+        }
+        return none
+    }
+}
+
+/// Evaluates a GPUI key-context predicate expression (`&&`, `||`, `!`, `( ... )`, `==`, `!=`, identifiers) with full parenthesis precedence.
+pub fn eval_key_context(expr: String, stack: List<KeyContext>) -> bool {
+    let trimmed = strip_outer_parens(expr.trim())
+    if trimmed.len() == 0 {
+        return true
+    }
+    // Split on top-level `||` (outside parentheses) first — lowest precedence.
+    let or_parts = split_top_level(trimmed, "||")
+    if or_parts.len() > 1 {
+        for part in or_parts {
+            if eval_key_context(part, stack) {
+                return true
+            }
+        }
+        return false
+    }
+    // Split on top-level `&&` (outside parentheses).
+    let and_parts = split_top_level(trimmed, "&&")
+    if and_parts.len() > 1 {
+        for part in and_parts {
+            if not eval_key_context(part, stack) {
+                return false
+            }
+        }
+        return true
+    }
+    if trimmed.starts_with("!") {
+        return not eval_key_context(trimmed[1..trimmed.len()], stack)
+    }
+    // Equality / inequality `key == val` or `key != val`
+    let neq_parts = split_top_level(trimmed, "!=")
+    if neq_parts.len() == 2 {
+        let k = neq_parts[0].trim()
+        let expected = neq_parts[1].trim()
+        return lookup_in_stack(k, stack) != some(expected)
+    }
+    let eq_parts = split_top_level(trimmed, "==")
+    if eq_parts.len() == 2 {
+        let k = eq_parts[0].trim()
+        let expected = eq_parts[1].trim()
+        return lookup_in_stack(k, stack) == some(expected)
+    }
+    return lookup_in_stack(trimmed, stack) != none
+}
+
+fn strip_outer_parens(s: String) -> String {
+    var cur = s.trim()
+    loop {
+        if cur.len() < 2 or cur.byte_at(0) != 40u8 or cur.byte_at(cur.len() - 1usize) != 41u8 {
+            return cur
+        }
+        var depth: i32 = 0
+        var closes_at_end = true
+        for i in 0usize..cur.len() {
+            let b = cur.byte_at(i)
+            if b == 40u8 {
+                depth += 1
+            } else if b == 41u8 {
+                depth -= 1
+                if depth == 0 and i + 1usize < cur.len() {
+                    closes_at_end = false
+                    break
+                }
+            }
+        }
+        if closes_at_end and depth == 0 {
+            cur = cur[1usize..(cur.len() - 1usize)].trim()
+        } else {
+            return cur
+        }
+    }
+}
+
+fn split_top_level(s: String, op: String) -> List<String> {
+    var parts = List<String>()
+    let op_len = op.len()
+    if op_len == 0 or s.len() < op_len {
+        parts.push(s.copy())
+        return parts
+    }
+    var depth: i32 = 0
+    var seg_start: usize = 0usize
+    var i: usize = 0usize
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == 40u8 {
+            depth += 1
+            i += 1usize
+        } else if b == 41u8 {
+            if depth > 0 { depth -= 1 }
+            i += 1usize
+        } else if depth == 0 and i + op_len <= s.len() and s[i..(i + op_len)] == op {
+            parts.push(s[seg_start..i])
+            i += op_len
+            seg_start = i
+        } else {
+            i += 1usize
+        }
+    }
+    parts.push(s[seg_start..s.len()])
+    return parts
+}
+
+fn lookup_in_stack(key: String, stack: List<KeyContext>) -> String? {
+    var i = stack.len()
+    while i > 0 {
+        i -= 1
+        if let v = stack[i].value_of(key) {
+            return some(v)
+        }
+    }
+    return none
+}
+
+pub struct KeyBinding {
+    pub keystrokes: List<Keystroke>
+    pub action_name: String
+    pub action_payload: String
+    pub context: String? = none
+    pub is_unbind: bool = false
+    pub precedence: i32 = 0
+}
+
+impl KeyBinding {
+    pub fn new(keys: String, action_name: String, context: String? = none, is_macos: bool = true) -> KeyBinding ! String {
+        let ks = try parse_keystrokes(keys, is_macos)
+        return KeyBinding {
+            keystrokes: ks,
+            action_name: action_name.copy(),
+            action_payload: String(),
+            context: if let c = context { some(c.copy()) } else { none },
+            is_unbind: false,
+            precedence: 0,
+        }
+    }
+
+    pub fn unbind(keys: String, action_name: String, context: String? = none, is_macos: bool = true) -> KeyBinding ! String {
+        let ks = try parse_keystrokes(keys, is_macos)
+        return KeyBinding {
+            keystrokes: ks,
+            action_name: action_name.copy(),
+            action_payload: String(),
+            context: if let c = context { some(c.copy()) } else { none },
+            is_unbind: true,
+            precedence: 0,
+        }
+    }
+}
+
+pub enum KeyMatchResult {
+    None
+    Pending
+    Matched { action_name: String, action_payload: String }
+}
+
+pub struct Keymap {
+    pub bindings: List<KeyBinding>
+}
+
+impl Keymap {
+    pub fn new() -> Keymap {
+        return Keymap { bindings: List<KeyBinding>() }
+    }
+
+    pub fn add_binding(mut self, binding: own KeyBinding) {
+        for existing in self.bindings {
+            if existing.action_name == binding.action_name and
+                existing.context == binding.context and
+                existing.is_unbind == binding.is_unbind and
+                existing.keystrokes.len() == binding.keystrokes.len() {
+                var same = true
+                for k in 0usize..existing.keystrokes.len() {
+                    if not existing.keystrokes[k].matches_binding(binding.keystrokes[k]) {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    return
+                }
+            }
+        }
+        self.bindings.push(binding)
+    }
+
+    pub fn clear(mut self) {
+        self.bindings.clear()
+    }
+
+    /// Matches `pending` keystrokes against bindings in `context_stack`. Later bindings win; `Unbind` cancels earlier ones.
+    pub fn match_keystrokes(self, pending: List<Keystroke>, context_stack: List<KeyContext>) -> KeyMatchResult {
+        if pending.len() == 0 {
+            return KeyMatchResult.None
+        }
+        var has_prefix = false
+        var unbound = Set<String>()
+        var i = self.bindings.len()
+        while i > 0 {
+            i -= 1
+            let b = self.bindings[i].copy()
+            let ctx_ok = if let c = b.context { eval_key_context(c, context_stack) } else { true }
+            if not ctx_ok {
+                continue
+            }
+            if b.keystrokes.len() < pending.len() {
+                continue
+            }
+            var prefix_match = true
+            for k in 0usize..pending.len() {
+                if not pending[k].matches_binding(b.keystrokes[k]) {
+                    prefix_match = false
+                    break
+                }
+            }
+            if not prefix_match {
+                continue
+            }
+            if b.keystrokes.len() == pending.len() {
+                if b.is_unbind {
+                    unbound.insert(b.action_name.copy())
+                } else if not unbound.contains("*") and not unbound.contains(b.action_name) {
+                    return KeyMatchResult.Matched {
+                        action_name: b.action_name.copy(),
+                        action_payload: b.action_payload.copy(),
+                    }
+                }
+            } else if not b.is_unbind and not unbound.contains("*") {
+                has_prefix = true
+            }
+        }
+        return if has_prefix { KeyMatchResult.Pending } else { KeyMatchResult.None }
+    }
+
+    /// Loads bindings from a Zed/GPUI-style JSON keymap array (`[{"context": "...", "bindings": {"cmd-s": "app::Save"}}]`).
+    pub fn load_json(mut self, json_text: String, is_macos: bool = true) ! String {
+        let ok(root) = json.parse(json_text) else {
+            fail "invalid keymap JSON"
+        }
+        let sections = match root {
+            json.Json.Array(items) => items.copy(),
+            _ => fail "keymap JSON root must be an array",
+        }
+        for sec in sections {
+            let map = match sec {
+                json.Json.Object(entries) => entries.copy(),
+                _ => continue,
+            }
+            var ctx_opt: String? = none
+            if let cv = map.find("context") {
+                match cv {
+                    json.Json.Str(s) => { ctx_opt = some(s.copy()) },
+                    _ => {},
+                }
+            }
+            if let bv = map.find("bindings") {
+                match bv {
+                    json.Json.Object(bmap) => {
+                        for (k, v) in bmap {
+                            match v {
+                                json.Json.Str(act) => {
+                                    let kb = try KeyBinding.new(k, act, ctx_opt, is_macos)
+                                    self.add_binding(kb)
+                                },
+                                json.Json.Null => {
+                                    let kb = try KeyBinding.unbind(k, String("*"), ctx_opt, is_macos)
+                                    self.add_binding(kb)
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+@test
+fn test_keymap_and_context_precedence() ! String {
+    var km = Keymap.new()
+    km.add_binding(try KeyBinding.new("up", "counter::Increment", some("Counter")))
+    km.add_binding(try KeyBinding.new("tab", "editor::Indent", some("Editor")))
+    km.add_binding(try KeyBinding.unbind("tab", "editor::Indent", some("Editor && !ReadOnly")))
+    km.add_binding(try KeyBinding.new("g g", "editor::Top", some("Editor")))
+
+    let ctx_counter: List<KeyContext> = [KeyContext.from_name("Counter")]
+    let up = try parse_keystrokes("up")
+    match km.match_keystrokes(up, ctx_counter) {
+        KeyMatchResult.Matched { action_name, .. } => assert(action_name == "counter::Increment"),
+        _ => panic("expected counter::Increment"),
+    }
+
+    let ctx_editor: List<KeyContext> = [KeyContext.from_name("Editor")]
+    let tab = try parse_keystrokes("tab")
+    match km.match_keystrokes(tab, ctx_editor) {
+        KeyMatchResult.None => {},
+        _ => panic("expected tab to be unbound in writable Editor"),
+    }
+
+    let g1 = try parse_keystrokes("g")
+    match km.match_keystrokes(g1, ctx_editor) {
+        KeyMatchResult.Pending => {},
+        _ => panic("expected pending chord for g"),
+    }
+    let gg = try parse_keystrokes("g g")
+    match km.match_keystrokes(gg, ctx_editor) {
+        KeyMatchResult.Matched { action_name, .. } => assert(action_name == "editor::Top"),
+        _ => panic("expected editor::Top"),
+    }
+}

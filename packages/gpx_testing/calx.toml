@@ -1,0 +1,10 @@
+[package]
+name = "gpx_testing"
+version = "0.1.0"
+description = "Playwright-style Locator, Expect, and UiSession UI test framework for GPUI.Calx"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }
+gpx_platform_headless = { path = "../gpx_platform_headless" }

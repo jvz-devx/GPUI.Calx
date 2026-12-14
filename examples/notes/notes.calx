@@ -1,0 +1,155 @@
+/// Notes example (ports examples/Notes): notes editor, real keyboard search filtering, and reactive State<T> settings.
+import gpx.accessibility.{AccessibilityRole}
+import gpx.element.{Element, UiCommand}
+import gpx.entity.{State}
+import gpx.ui.{heading, vstack}
+import gpx.view.{View, ViewCx}
+import gpx_components.{handle_text_input_command}
+import gpx_components.text_edit_model.{TextEditModel}
+import gpx_desktop.{DesktopApp}
+import gpx_kit.{Kit}
+import gpx_testing.{Loc, UiSession}
+
+pub struct NoteDoc {
+    pub title: String
+    pub body: String
+}
+
+pub struct NotesApp {
+    pub notes: List<NoteDoc>
+    pub selected: usize = 0
+    pub split_ratio: f32 = 0.3f32
+    pub active_field: String = "note-body"
+    pub search: TextEditModel
+    pub editor: TextEditModel
+    pub font_size: State<i32>
+}
+
+impl NotesApp {
+    pub fn new(cx: mut ViewCx) -> NotesApp {
+        let docs: List<NoteDoc> = [
+            NoteDoc { title: String("Architecture"), body: String("GPUI.Calx runs on Apple Silicon Metal and SoftwareRaster.") },
+            NoteDoc { title: String("Checklist"), body: String("Verify UAX #14 line breaking and Playwright-style UI tests.") },
+        ]
+        return NotesApp {
+            notes: docs,
+            selected: 0usize,
+            search: TextEditModel.new("", "Search notes..."),
+            editor: TextEditModel.new("GPUI.Calx runs on Apple Silicon Metal and SoftwareRaster.", "Write note...", true),
+            font_size: cx.state(14, "FontSize"),
+        }
+    }
+
+    pub fn filtered_indices(self) -> List<usize> {
+        let q = self.search.text.trim().to_lower_root()
+        var out = List<usize>()
+        for i in 0usize..self.notes.len() {
+            let n = self.notes[i].copy()
+            if q.len() == 0 or n.title.to_lower_root().contains(q) or n.body.to_lower_root().contains(q) {
+                out.push(i)
+            }
+        }
+        return out
+    }
+}
+
+impl View for NotesApp {
+    fn render(self, cx: mut ViewCx) -> Element {
+        let k = Kit.from_cx(cx)
+        let fs = cx.read(self.font_size)
+        let indices = self.filtered_indices()
+        var titles = List<String>()
+        var visible_sel: usize? = none
+        for pos in 0usize..indices.len() {
+            let real_idx = indices[pos]
+            titles.push(self.notes[real_idx].title.copy())
+            if real_idx == self.selected {
+                visible_sel = some(pos)
+            }
+        }
+        let sidebar = vstack([
+            k.text_field("notes-search", self.search).label("Search").focused(self.active_field == "notes-search").el(),
+            k.list_box("notes-list", titles).selected_opt(visible_sel).el(),
+            k.primary_btn("New Note", "notes::New"),
+        ]).gap_2().p_2()
+
+        let main_pane = vstack([
+            heading("Editor ({fs}px)"),
+            k.text_area("note-body", self.editor).height(260.0).label("Note Body").focused(self.active_field == "note-body").el(),
+        ]).gap_2().p_3().font_size(f64(fs))
+
+        return k.root(k.splitter("notes-split", sidebar, main_pane).ratio(f64(self.split_ratio)).el())
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if cmd.is_action("focus_input") {
+            self.active_field = cmd.payload.copy()
+            cx.notify()
+            return
+        }
+        if cmd.is_action("notes-split::drag") and cmd.kind == "mouse_move" and cmd.pressed {
+            let next = self.split_ratio + cmd.position.x / 800.0f32
+            self.split_ratio = if next < 0.15f32 { 0.15f32 } else if next > 0.75f32 { 0.75f32 } else { next }
+            cx.notify()
+            return
+        }
+        if handle_text_input_command(mut self.search, "notes-search", cmd) {
+            cx.notify()
+            return
+        }
+        if handle_text_input_command(mut self.editor, "note-body", cmd) {
+            if self.selected < self.notes.len() {
+                self.notes[self.selected].body = self.editor.text.copy()
+            }
+            cx.notify()
+            return
+        }
+        if cmd.is_action("notes::New") {
+            let num = self.notes.len() + 1usize
+            self.notes.push(NoteDoc { title: "Note {num}", body: String() })
+            self.selected = self.notes.len() - 1usize
+            self.editor = TextEditModel.new("", "Write note...", true)
+            cx.notify()
+            return
+        }
+        if cmd.is_action("notes-list::select") {
+            if let vis_idx = cmd.payload_usize() {
+                let indices = self.filtered_indices()
+                if vis_idx < indices.len() {
+                    let real_idx = indices[vis_idx]
+                    self.selected = real_idx
+                    self.editor = TextEditModel.new(self.notes[real_idx].body, "Write note...", true)
+                    cx.notify()
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    var cx = ViewCx.new(true)
+    let view = NotesApp.new(mut cx)
+    let res = DesktopApp.run_with_cx(view, cx, "GPUI.Calx Notes", 800.0, 500.0)
+    println("Notes ran on {res.backend}: frames={res.frames_drawn}, primitives={res.primitives}")
+}
+
+@test
+fn test_notes_reactive_state_and_search() ! String {
+    var cx = ViewCx.new(true)
+    let view = NotesApp.new(mut cx)
+    var app = UiSession.mount_with_cx(view, cx, 800.0, 500.0, "Notes")
+    try app.expect_count(Loc.role(AccessibilityRole.ListItem), 2usize)
+    // Filter to the second note ("Checklist") and click it — must select real index 1, not index 0!
+    try app.fill(Loc.text_input("Search"), "UAX")
+    assert(app.tracked_read_count() == 1)
+    try app.expect_count(Loc.role(AccessibilityRole.ListItem), 1usize)
+    try app.click(Loc.list_item("Checklist"))
+    assert(app.view.selected == 1usize)
+    assert(app.view.editor.text.contains("UAX #14"))
+    assert(app.cx.write(mut app.view.font_size, 16))
+    assert(app.redraw_if_dirty())
+    assert(not app.redraw_if_dirty())
+    try app.click_button("New Note")
+    assert(app.view.notes.len() == 3usize)
+    try app.expect_visible(Loc.text_area("Note Body"))
+}

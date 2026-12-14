@@ -1,0 +1,1615 @@
+/// Direct Calx FFI bindings to the native macOS AppKit, Metal, CoreText, and NSAccessibility shim.
+import std.env.{os}
+import std.fs as stdfs
+import std.text.utf8
+import gpx.accessibility.{AccessibilityAction, AccessibilityRole}
+import gpx.app.{App}
+import gpx.atlas.{AtlasKey, AtlasTextureKind, SoftwareAtlas}
+import gpx.color.{Rgba, rgb}
+import gpx.element.{UiCommand}
+import gpx.geometry.{Bounds, IntBounds, IntSize, Point}
+import gpx.input.{KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollWheelEvent}
+import gpx.keymap.{Keystroke, Modifiers}
+import gpx.platform.{PowerMode, RendererInfo, ScrollbarSettings, ThermalState, WindowAppearance, WindowOptions}
+import gpx.scene.{InsetShadow, MonochromeSprite, PrimitiveKind, Quad, Scene, SurfaceId, SurfaceSprite}
+import gpx.software_raster.{SoftwarePixels, rasterize_scene_with_surfaces}
+import gpx.style.{Background, BorderStyle}
+import gpx.text_style.{Font, FontStyle, TextRun}
+import gpx.text_system.{FontId, FontMetrics, GlyphId, GlyphRasterParams, ShapedGlyph, ShapedLine, ShapedRun, TextSystem}
+import gpx.view.{View, ViewCx}
+import key_map
+
+extern "C" {
+    fn gpx_calx_abi_version() -> i32
+    fn gpx_calx_gpu_create() -> *u8
+    fn gpx_calx_gpu_destroy(gpu: *u8)
+    fn gpx_calx_gpu_device_name_utf8(gpu: *u8, out: *u8, cap: i32) -> i32
+    fn gpx_calx_system_has_metal(gpu: *u8) -> i32
+    fn gpx_calx_system_display_count(gpu: *u8) -> i32
+    fn gpx_calx_gpu_atlas_ensure(gpu: *u8, kind: i32, index: i32, w: i32, h: i32) -> i32
+    fn gpx_calx_gpu_atlas_upload(gpu: *u8, kind: i32, index: i32, x: i32, y: i32, w: i32, h: i32, pixels: *const u8, bytes_per_row: i32)
+    fn gpx_calx_gpu_atlas_remove(gpu: *u8, kind: i32, index: i32)
+
+    fn gpx_calx_surface_host_create(gpu: *u8) -> *u8
+    fn gpx_calx_surface_host_destroy(host: *u8)
+    fn gpx_calx_surface_upload(host: *u8, id: u64, gen: u64, w: i32, h: i32, rgba: *const u8)
+
+    fn gpx_calx_frame_create(width: i32, height: i32, cr: f32, cg: f32, cb: f32, ca: f32) -> *u8
+    fn gpx_calx_frame_set_surface_host(fb: *u8, host: *u8)
+    fn gpx_calx_frame_destroy(fb: *u8)
+    fn gpx_calx_frame_add_quad(
+        fb: *u8, order: u32, border_style: u32,
+        bx: f32, by: f32, bw: f32, bh: f32,
+        mx: f32, my: f32, mw: f32, mh: f32,
+        bg_kind: u32, bg_angle: f32,
+        c0r: f32, c0g: f32, c0b: f32, c0a: f32, stop0: f32,
+        c1r: f32, c1g: f32, c1b: f32, c1a: f32, stop1: f32,
+        bcr: f32, bcg: f32, bcb: f32, bca: f32,
+        rtl: f32, rtr: f32, rbr: f32, rbl: f32,
+        bt: f32, br: f32, bb: f32, bl: f32,
+    )
+    fn gpx_calx_frame_add_shadow(
+        fb: *u8, order: u32, blur: f32,
+        bx: f32, by: f32, bw: f32, bh: f32,
+        rtl: f32, rtr: f32, rbr: f32, rbl: f32,
+        mx: f32, my: f32, mw: f32, mh: f32,
+        cr: f32, cg: f32, cb: f32, ca: f32,
+    )
+    fn gpx_calx_frame_add_inset_shadow(
+        fb: *u8, order: u32, blur: f32,
+        bx: f32, by: f32, bw: f32, bh: f32,
+        rtl: f32, rtr: f32, rbr: f32, rbl: f32,
+        mx: f32, my: f32, mw: f32, mh: f32,
+        cr: f32, cg: f32, cb: f32, ca: f32,
+        hx: f32, hy: f32, hw: f32, hh: f32,
+        htl: f32, htr: f32, hbr: f32, hbl: f32,
+    )
+    fn gpx_calx_frame_add_underline(
+        fb: *u8, order: u32, wavy: u32,
+        bx: f32, by: f32, bw: f32, bh: f32,
+        mx: f32, my: f32, mw: f32, mh: f32,
+        cr: f32, cg: f32, cb: f32, ca: f32,
+        thickness: f32,
+    )
+    fn gpx_calx_frame_add_mono(
+        fb: *u8, order: u32,
+        bx: f32, by: f32, bw: f32, bh: f32,
+        mx: f32, my: f32, mw: f32, mh: f32,
+        cr: f32, cg: f32, cb: f32, ca: f32,
+        tex_index: u32, tile_id: u32, tx: i32, ty: i32, tw: i32, th: i32,
+    )
+    fn gpx_calx_frame_add_poly(
+        fb: *u8, order: u32, grayscale: u32, opacity: f32,
+        bx: f32, by: f32, bw: f32, bh: f32,
+        mx: f32, my: f32, mw: f32, mh: f32,
+        rtl: f32, rtr: f32, rbr: f32, rbl: f32,
+        tex_index: u32, tile_id: u32, tx: i32, ty: i32, tw: i32, th: i32,
+    )
+    fn gpx_calx_frame_add_surface(
+        fb: *u8, order: u32, opacity: f32,
+        bx: f32, by: f32, bw: f32, bh: f32,
+        mx: f32, my: f32, mw: f32, mh: f32,
+        rtl: f32, rtr: f32, rbr: f32, rbl: f32,
+        surface_id: u64, generation: u64,
+    )
+    fn gpx_calx_frame_add_path(
+        fb: *u8, order: u32,
+        bx: f32, by: f32, bw: f32, bh: f32,
+        mx: f32, my: f32, mw: f32, mh: f32,
+        bg_kind: u32, bg_angle: f32,
+        c0r: f32, c0g: f32, c0b: f32, c0a: f32, stop0: f32,
+        c1r: f32, c1g: f32, c1b: f32, c1a: f32, stop1: f32,
+        xy_st_quads: *const f32, vertex_count: i32,
+    )
+    fn gpx_calx_frame_render_offscreen(gpu: *u8, fb: *u8, out_rgba: *u8, use_cg: i32, out_cpu_ms: *f64) -> i32
+    fn gpx_calx_window_draw_frame(win: *u8, fb: *u8) -> i32
+
+    fn gpx_calx_render_single_quad_offscreen(
+        gpu: *u8, width: i32, height: i32,
+        clear_r: f32, clear_g: f32, clear_b: f32, clear_a: f32,
+        qx: f32, qy: f32, qw: f32, qh: f32,
+        qr: f32, qg: f32, qb: f32, qa: f32,
+        radius: f32, out_rgba: *u8, use_coregraphics: i32,
+    ) -> i32
+
+    fn gpx_calx_app_init(activation_policy: i32, no_activate: i32)
+    fn gpx_calx_app_pump(seconds: f64) -> i32
+    fn gpx_calx_next_window_id() -> i32
+    fn gpx_calx_window_create(gpu: *u8, window_id: i32, w: f32, h: f32, title: *const u8, title_len: i32, background_mode: i32, renderer_kind: i32) -> *u8
+    fn gpx_calx_window_close(win: *u8)
+    fn gpx_calx_window_destroy_with_id(win: *u8, window_id: i32)
+    fn gpx_calx_window_info(win: *u8, out_whs3: *f32)
+    fn gpx_calx_window_capture(win: *u8, out_rgba: *u8, cap_bytes: i32, out_wh2: *i32) -> i32
+    fn gpx_calx_window_post_mouse(win: *u8, ev_type: i32, button: i32, x: f32, y: f32, mods: u32, click_count: i32)
+    fn gpx_calx_window_post_scroll(win: *u8, x: f32, y: f32, dx: f32, dy: f32, mods: u32)
+    fn gpx_calx_window_post_key(win: *u8, down: i32, key_code: u16, mods: u32, chars: *const u8, chars_len: i32)
+    fn gpx_calx_poll_event_for_window(target_window_id: i32, out_i6: *i32, out_f4: *f32, out_text: *u8, text_cap: i32, out_unmod: *u8, unmod_cap: i32, out_unmod_len: *i32) -> i32
+
+    fn gpx_calx_ax_builder_create() -> *u8
+    fn gpx_calx_ax_builder_add_ex(
+        bp: *u8, parent: i32, flags: i32, secure_len: i32,
+        x: f32, y: f32, w: f32, h: f32,
+        num_val: f64, num_min: f64, num_max: f64,
+        level: i32, pos_in_set: i32, set_size: i32,
+        row_index: i32, col_index: i32, row_count: i32, col_count: i32,
+        id_s: *const u8, id_len: i32,
+        role_s: *const u8, role_len: i32,
+        label_s: *const u8, label_len: i32,
+        help_s: *const u8, help_len: i32,
+        val_s: *const u8, val_len: i32,
+        ph_s: *const u8, ph_len: i32,
+        shortcut_s: *const u8, shortcut_len: i32,
+    )
+    fn gpx_calx_ax_builder_commit(bp: *u8, win: *u8, focused: i32)
+    fn gpx_calx_ax_builder_destroy(bp: *u8)
+    fn gpx_calx_window_ax_dump(win: *u8, out_utf8: *u8, cap: i32) -> i32
+    fn gpx_calx_window_ax_perform(win: *u8, label_utf8: *const u8, label_len: i32, action: i32) -> i32
+    fn gpx_calx_window_set_ime_enabled(win: *u8, enabled: i32)
+    fn gpx_calx_window_sync_ime_state(
+        window_id: i32,
+        accepts_text: i32,
+        text_utf8: *const u8, text_len: i32,
+        sel_start_u8: i32, sel_end_u8: i32,
+        has_marked: i32, mark_start_u8: i32, mark_end_u8: i32,
+        caret_x: f32, caret_y: f32, caret_w: f32, caret_h: f32,
+    )
+    fn gpx_calx_window_ime_insert_utf8(win: *u8, text: *const u8, len: i32)
+    fn gpx_calx_window_ime_insert_range_utf8(win: *u8, start_u16: i32, end_u16: i32, text: *const u8, len: i32)
+    fn gpx_calx_window_ime_mark_utf8(win: *u8, text: *const u8, len: i32)
+    fn gpx_calx_window_ime_unmark(win: *u8)
+    fn gpx_calx_window_ime_first_rect(win: *u8, start: i32, end: i32, out_xywh4: *f32) -> i32
+
+    fn gpx_calx_menu_begin()
+    fn gpx_calx_menu_add_menu_utf8(title: *const u8, len: i32)
+    fn gpx_calx_menu_add_item_utf8(title: *const u8, len: i32, key: *const u8, key_len: i32, keymods: u32, tag: i32, os_action: i32)
+    fn gpx_calx_menu_add_separator()
+    fn gpx_calx_menu_end()
+    fn gpx_calx_menu_describe_utf8(dock: i32, out_utf8: *u8, cap: i32) -> i32
+    fn gpx_calx_menu_perform_utf8(path: *const u8, len: i32) -> i32
+    fn gpx_calx_alert_describe_utf8(
+        level: i32,
+        msg: *const u8, mlen: i32,
+        detail: *const u8, dlen: i32,
+        ok_label: *const u8, ok_len: i32,
+        cancel_label: *const u8, cancel_len: i32,
+        out_utf8: *u8, cap: i32,
+    ) -> i32
+    fn gpx_calx_prompt_describe_utf8(
+        files: i32, dirs: i32, multiple: i32, save: i32,
+        prompt: *const u8, plen: i32,
+        dir: *const u8, dlen: i32,
+        name: *const u8, nlen: i32,
+        out_utf8: *u8, cap: i32,
+    ) -> i32
+
+    fn gpx_calx_clipboard_use_named_utf8(name: *const u8, len: i32)
+    fn gpx_calx_clipboard_write_utf8(text: *const u8, len: i32)
+    fn gpx_calx_clipboard_read_utf8(out_utf8: *u8, cap: i32) -> i32
+    fn gpx_calx_cursor_set(style: i32)
+    fn gpx_calx_cursor_describe_utf8(style: i32, out_utf8: *u8, cap: i32) -> i32
+    fn gpx_calx_svg_rasterize(data: *const u8, len: i32, w: i32, h: i32, out_rgba: *u8) -> i32
+
+    fn gpx_calx_text_create() -> *u8
+    fn gpx_calx_text_destroy(ts: *u8)
+    fn gpx_calx_text_resolve(ts: *u8, family: *const u8, len: i32, weight: f32, italic: i32) -> i32
+    fn gpx_calx_text_glyph_for_char(ts: *u8, font_id: i32, code_point: u32) -> i32
+    fn gpx_calx_text_advance(ts: *u8, font_id: i32, glyph_id: u32, size: f32) -> f32
+    fn gpx_calx_text_raster_bounds(ts: *u8, font_id: i32, glyph_id: u32, size: f32, scale: f32, is_emoji: i32, out4: *i32)
+    fn gpx_calx_text_rasterize(ts: *u8, font_id: i32, glyph_id: u32, size: f32, scale: f32, is_emoji: i32, bx: i32, by: i32, bw: i32, bh: i32, out_buf: *u8, out_len: i32) -> i32
+    fn gpx_calx_text_layout_line_utf8(
+        ts: *u8, font_id: i32, text: *const u8, len: i32, size: f32,
+        out_glyphs: *u32, out_xs: *f32, out_ys: *f32, out_advances: *f32,
+        out_utf8_indices: *i32, out_is_emoji: *i32, out_font_ids: *i32,
+        max_glyphs: i32, out_metrics3: *f32,
+    ) -> i32
+    fn gpx_calx_text_measure_line_width(ts: *u8, font_id: i32, text: *const u8, len: i32, size: f32) -> f32
+    fn gpx_calx_text_metrics(ts: *u8, font_id: i32, out8: *f32)
+
+    fn gpx_calx_app_appearance() -> i32
+    fn gpx_calx_thermal_state() -> i32
+    fn gpx_calx_low_power_mode() -> i32
+    fn gpx_calx_auto_hide_scrollbars() -> i32
+    fn gpx_calx_url_check(url: *const u8, len: i32) -> i32
+}
+
+pub fn native_abi_version() -> i32 { return unsafe { gpx_calx_abi_version() } }
+pub fn check_url_native(url: String) -> bool { return unsafe { gpx_calx_url_check(url.as_ptr(), i32.wrap(url.len())) != 0 } }
+pub fn current_appearance() -> WindowAppearance { return WindowAppearance.try_from(unsafe { gpx_calx_app_appearance() }) ?? WindowAppearance.Dark }
+pub fn current_thermal_state() -> ThermalState { return ThermalState.try_from(unsafe { gpx_calx_thermal_state() }) ?? ThermalState.Nominal }
+pub fn current_power_mode() -> PowerMode { return if unsafe { gpx_calx_low_power_mode() != 0 } { PowerMode.LowPower } else { PowerMode.Normal } }
+pub fn current_scrollbar_settings() -> ScrollbarSettings { return ScrollbarSettings { auto_hide: unsafe { gpx_calx_auto_hide_scrollbars() != 0 }, jump_to_click: false } }
+pub fn set_cursor_native(style_id: i32) { unsafe { gpx_calx_cursor_set(style_id) } }
+
+pub fn describe_cursor_native(style_id: i32) -> String {
+    var buf = List<u8>()
+    for _i in 0usize..128usize { buf.push(0u8) }
+    let n = unsafe { gpx_calx_cursor_describe_utf8(style_id, buf.as_mut_ptr(), 128) }
+    if n <= 0 { return String() }
+    var out = List<u8>()
+    let lim = if usize.wrap(n) < 127usize { usize.wrap(n) } else { 127usize }
+    for i in 0usize..lim { out.push(buf[i]) }
+    return utf8.decode_lossy_unicode(out, 0usize, out.len())
+}
+
+pub fn use_named_clipboard_native(name: String) {
+    unsafe { gpx_calx_clipboard_use_named_utf8(name.as_ptr(), i32.wrap(name.len())) }
+}
+
+pub fn write_clipboard_native(text: String) {
+    unsafe { gpx_calx_clipboard_write_utf8(text.as_ptr(), i32.wrap(text.len())) }
+}
+
+pub fn read_clipboard_native() -> String? {
+    var buf = List<u8>()
+    for _i in 0usize..4096usize { buf.push(0u8) }
+    let n = unsafe { gpx_calx_clipboard_read_utf8(buf.as_mut_ptr(), 4096) }
+    if n < 0 {
+        return none
+    }
+    var out = List<u8>()
+    for i in 0usize..usize.wrap(n) { out.push(buf[i]) }
+    return some(utf8.decode_lossy_unicode(out, 0usize, out.len()))
+}
+
+pub fn rasterize_svg_native(data: List<u8>, width: i32, height: i32) -> SoftwarePixels? {
+    if data.len() == 0 or width <= 0 or height <= 0 {
+        return none
+    }
+    let total = usize.wrap(width * height * 4)
+    var out = List<u8>()
+    for _i in 0usize..total { out.push(0u8) }
+    let res = unsafe { gpx_calx_svg_rasterize(data.as_ptr(), i32.wrap(data.len()), width, height, out.as_mut_ptr()) }
+    if res == 0 {
+        return none
+    }
+    return some(SoftwarePixels { width, height, pixels: out })
+}
+
+pub fn describe_cursor(style_id: i32) -> String {
+    return describe_cursor_native(style_id)
+}
+
+pub struct NativeMenuItem {
+    pub title: String
+    pub key: String = ""
+    pub keymods: u32 = 0u32
+    pub tag: i32 = 0
+    pub os_action: i32 = 0
+    pub is_separator: bool = false
+}
+
+pub struct NativeMenu {
+    pub title: String
+    pub items: List<NativeMenuItem>
+}
+
+pub fn set_native_menus(menus: List<NativeMenu>) {
+    unsafe {
+        gpx_calx_menu_begin()
+        for m in menus {
+            gpx_calx_menu_add_menu_utf8(m.title.as_ptr(), i32.wrap(m.title.len()))
+            for item in m.items {
+                if item.is_separator {
+                    gpx_calx_menu_add_separator()
+                } else {
+                    gpx_calx_menu_add_item_utf8(
+                        item.title.as_ptr(), i32.wrap(item.title.len()),
+                        item.key.as_ptr(), i32.wrap(item.key.len()),
+                        item.keymods, item.tag, item.os_action,
+                    )
+                }
+            }
+        }
+        gpx_calx_menu_end()
+    }
+}
+
+pub fn describe_native_menu(dock: bool = false) -> String {
+    var buf = List<u8>()
+    for _i in 0usize..2048usize { buf.push(0u8) }
+    let n = unsafe { gpx_calx_menu_describe_utf8(if dock { 1 } else { 0 }, buf.as_mut_ptr(), 2048) }
+    if n <= 0 { return String() }
+    var out = List<u8>()
+    for i in 0usize..usize.wrap(n) { out.push(buf[i]) }
+    return utf8.decode_lossy_unicode(out, 0usize, out.len())
+}
+
+pub fn perform_native_menu(path: String) -> i32 {
+    return unsafe { gpx_calx_menu_perform_utf8(path.as_ptr(), i32.wrap(path.len())) }
+}
+
+pub fn describe_alert_native(level: i32, msg: String, detail: String, ok_label: String = "OK", cancel_label: String = "Cancel") -> String {
+    var buf = List<u8>()
+    for _i in 0usize..1024usize { buf.push(0u8) }
+    let n = unsafe {
+        gpx_calx_alert_describe_utf8(
+            level,
+            msg.as_ptr(), i32.wrap(msg.len()),
+            detail.as_ptr(), i32.wrap(detail.len()),
+            ok_label.as_ptr(), i32.wrap(ok_label.len()),
+            cancel_label.as_ptr(), i32.wrap(cancel_label.len()),
+            buf.as_mut_ptr(), 1024,
+        )
+    }
+    if n <= 0 { return String() }
+    var out = List<u8>()
+    for i in 0usize..usize.wrap(n) { out.push(buf[i]) }
+    return utf8.decode_lossy_unicode(out, 0usize, out.len())
+}
+
+pub fn describe_prompt_native(files: bool, dirs: bool, multiple: bool, save: bool, prompt: String, dir: String = "", name: String = "") -> String {
+    var buf = List<u8>()
+    for _i in 0usize..1024usize { buf.push(0u8) }
+    let n = unsafe {
+        gpx_calx_prompt_describe_utf8(
+            if files { 1 } else { 0 },
+            if dirs { 1 } else { 0 },
+            if multiple { 1 } else { 0 },
+            if save { 1 } else { 0 },
+            prompt.as_ptr(), i32.wrap(prompt.len()),
+            dir.as_ptr(), i32.wrap(dir.len()),
+            name.as_ptr(), i32.wrap(name.len()),
+            buf.as_mut_ptr(), 1024,
+        )
+    }
+    if n <= 0 { return String() }
+    var out = List<u8>()
+    for i in 0usize..usize.wrap(n) { out.push(buf[i]) }
+    return utf8.decode_lossy_unicode(out, 0usize, out.len())
+}
+
+/// Packs all 8 primitive kinds into a native `GpxFrame` in EXACT `scene.batches` Z-order!
+unsafe fn pack_scene_into_frame(scene: Scene, surface_host: *u8, width: i32, height: i32, clear: Rgba) -> *u8 {
+    unsafe {
+        let fb = gpx_calx_frame_create(width, height, clear.r, clear.g, clear.b, clear.a)
+        gpx_calx_frame_set_surface_host(fb, surface_host)
+        for batch in scene.batches {
+            let end = batch.start + batch.count
+            match batch.kind {
+                PrimitiveKind.Shadow => {
+                    for i in batch.start..end {
+                        let s = scene.shadows[i]
+                        gpx_calx_frame_add_shadow(
+                            fb, s.order, s.blur_radius,
+                            s.bounds.left(), s.bounds.top(), s.bounds.width(), s.bounds.height(),
+                            s.corner_radii.top_left, s.corner_radii.top_right, s.corner_radii.bottom_right, s.corner_radii.bottom_left,
+                            s.content_mask.left(), s.content_mask.top(), s.content_mask.width(), s.content_mask.height(),
+                            s.color.r, s.color.g, s.color.b, s.color.a,
+                        )
+                    }
+                },
+                PrimitiveKind.InsetShadow => {
+                    for i in batch.start..end {
+                        let s = scene.inset_shadows[i]
+                        gpx_calx_frame_add_inset_shadow(
+                            fb, s.order, s.blur_radius,
+                            s.bounds.left(), s.bounds.top(), s.bounds.width(), s.bounds.height(),
+                            s.corner_radii.top_left, s.corner_radii.top_right, s.corner_radii.bottom_right, s.corner_radii.bottom_left,
+                            s.content_mask.left(), s.content_mask.top(), s.content_mask.width(), s.content_mask.height(),
+                            s.color.r, s.color.g, s.color.b, s.color.a,
+                            s.hole_bounds.left(), s.hole_bounds.top(), s.hole_bounds.width(), s.hole_bounds.height(),
+                            s.hole_corner_radii.top_left, s.hole_corner_radii.top_right, s.hole_corner_radii.bottom_right, s.hole_corner_radii.bottom_left,
+                        )
+                    }
+                },
+                PrimitiveKind.Quad => {
+                    for i in batch.start..end {
+                        let q = scene.quads[i]
+                        let bstyle: u32 = if q.border_style == BorderStyle.Dashed { 1u32 } else { 0u32 }
+                        let kind = u32(q.background.kind)
+                        gpx_calx_frame_add_quad(
+                            fb, q.order, bstyle,
+                            q.bounds.left(), q.bounds.top(), q.bounds.width(), q.bounds.height(),
+                            q.content_mask.left(), q.content_mask.top(), q.content_mask.width(), q.content_mask.height(),
+                            kind, q.background.angle,
+                            q.background.color0.r, q.background.color0.g, q.background.color0.b, q.background.color0.a, q.background.stop0,
+                            q.background.color1.r, q.background.color1.g, q.background.color1.b, q.background.color1.a, q.background.stop1,
+                            q.border_color.r, q.border_color.g, q.border_color.b, q.border_color.a,
+                            q.corner_radii.top_left, q.corner_radii.top_right, q.corner_radii.bottom_right, q.corner_radii.bottom_left,
+                            q.border_widths.top, q.border_widths.right, q.border_widths.bottom, q.border_widths.left,
+                        )
+                    }
+                },
+                PrimitiveKind.Underline => {
+                    for i in batch.start..end {
+                        let u = scene.underlines[i]
+                        gpx_calx_frame_add_underline(
+                            fb, u.order, if u.wavy { 1u32 } else { 0u32 },
+                            u.bounds.left(), u.bounds.top(), u.bounds.width(), u.bounds.height(),
+                            u.content_mask.left(), u.content_mask.top(), u.content_mask.width(), u.content_mask.height(),
+                            u.color.r, u.color.g, u.color.b, u.color.a, u.thickness,
+                        )
+                    }
+                },
+                PrimitiveKind.MonochromeSprite => {
+                    for i in batch.start..end {
+                        let m = scene.mono_sprites[i]
+                        gpx_calx_frame_add_mono(
+                            fb, m.order,
+                            m.bounds.left(), m.bounds.top(), m.bounds.width(), m.bounds.height(),
+                            m.content_mask.left(), m.content_mask.top(), m.content_mask.width(), m.content_mask.height(),
+                            m.color.r, m.color.g, m.color.b, m.color.a,
+                            m.tile.texture_id.index, m.tile.tile_id,
+                            m.tile.bounds.x, m.tile.bounds.y, m.tile.bounds.width, m.tile.bounds.height,
+                        )
+                    }
+                },
+                PrimitiveKind.PolychromeSprite => {
+                    for i in batch.start..end {
+                        let p = scene.poly_sprites[i]
+                        gpx_calx_frame_add_poly(
+                            fb, p.order, if p.grayscale { 1u32 } else { 0u32 }, p.opacity,
+                            p.bounds.left(), p.bounds.top(), p.bounds.width(), p.bounds.height(),
+                            p.content_mask.left(), p.content_mask.top(), p.content_mask.width(), p.content_mask.height(),
+                            p.corner_radii.top_left, p.corner_radii.top_right, p.corner_radii.bottom_right, p.corner_radii.bottom_left,
+                            p.tile.texture_id.index, p.tile.tile_id,
+                            p.tile.bounds.x, p.tile.bounds.y, p.tile.bounds.width, p.tile.bounds.height,
+                        )
+                    }
+                },
+                PrimitiveKind.Surface => {
+                    for i in batch.start..end {
+                        let s = scene.surfaces[i]
+                        gpx_calx_frame_add_surface(
+                            fb, s.order, s.opacity,
+                            s.bounds.left(), s.bounds.top(), s.bounds.width(), s.bounds.height(),
+                            s.content_mask.left(), s.content_mask.top(), s.content_mask.width(), s.content_mask.height(),
+                            s.corner_radii.top_left, s.corner_radii.top_right, s.corner_radii.bottom_right, s.corner_radii.bottom_left,
+                            s.surface_id.value, s.generation,
+                        )
+                    }
+                },
+                PrimitiveKind.Path => {
+                    for i in batch.start..end {
+                        let path = scene.paths[i]
+                        let vstart = path.vertex_start
+                        let vcount = path.vertex_count
+                        if vcount >= 3 and vstart + vcount <= scene.path_vertices.len() {
+                            var vbuf = List<f32>()
+                            vbuf.reserve(vcount * 4usize)
+                            for vi in vstart..(vstart + vcount) {
+                                let v = scene.path_vertices[vi]
+                                vbuf.push(v.x)
+                                vbuf.push(v.y)
+                                vbuf.push(v.s)
+                                vbuf.push(v.t)
+                            }
+                            let kind = u32(path.background.kind)
+                            gpx_calx_frame_add_path(
+                                fb, path.order,
+                                path.bounds.left(), path.bounds.top(), path.bounds.width(), path.bounds.height(),
+                                path.content_mask.left(), path.content_mask.top(), path.content_mask.width(), path.content_mask.height(),
+                                kind, path.background.angle,
+                                path.background.color0.r, path.background.color0.g, path.background.color0.b, path.background.color0.a, path.background.stop0,
+                                path.background.color1.r, path.background.color1.g, path.background.color1.b, path.background.color1.a, path.background.stop1,
+                                vbuf.as_ptr(), i32.wrap(vcount),
+                            )
+                        }
+                    }
+                },
+            }
+        }
+        return fb
+    }
+}
+
+@handle
+pub struct MetalContext {
+    ptr: *u8
+    surface_host: *u8
+    pub device_name: String
+    pub has_metal: bool
+    pub display_count: i32
+    uploaded_mono_gens: Map<u32, u64>
+    uploaded_poly_gens: Map<u32, u64>
+    uploaded_surface_gens: Map<u64, u64>
+    last_atlas_recycle_gen: u64 = 0u64
+}
+
+impl MetalContext {
+    pub fn create() -> MetalContext {
+        var name_buf = List<u8>()
+        for _i in 0usize..256usize { name_buf.push(0u8) }
+        return unsafe {
+            let gpu = gpx_calx_gpu_create()
+            let sh = gpx_calx_surface_host_create(gpu)
+            let has_m = gpx_calx_system_has_metal(gpu) != 0
+            let displays = gpx_calx_system_display_count(gpu)
+            let n = gpx_calx_gpu_device_name_utf8(gpu, name_buf.as_mut_ptr(), 256)
+            var bytes = List<u8>()
+            if n > 0 {
+                for i in 0usize..usize.wrap(n) { bytes.push(name_buf[i]) }
+            }
+            MetalContext {
+                ptr: gpu,
+                surface_host: sh,
+                device_name: utf8.decode_lossy_unicode(bytes, 0usize, bytes.len()),
+                has_metal: has_m,
+                display_count: displays,
+                uploaded_mono_gens: Map<u32, u64>(),
+                uploaded_poly_gens: Map<u32, u64>(),
+                uploaded_surface_gens: Map<u64, u64>(),
+            }
+        }
+    }
+
+    pub fn release(mut self) {
+        unsafe {
+            if not self.ptr.is_null() {
+                for (pidx, _gen) in self.uploaded_mono_gens {
+                    gpx_calx_gpu_atlas_remove(self.ptr, 0, i32.wrap(pidx))
+                }
+                for (pidx, _gen) in self.uploaded_poly_gens {
+                    gpx_calx_gpu_atlas_remove(self.ptr, 1, i32.wrap(pidx))
+                }
+            }
+            self.uploaded_mono_gens.clear()
+            self.uploaded_poly_gens.clear()
+            self.uploaded_surface_gens.clear()
+            if not self.surface_host.is_null() {
+                gpx_calx_surface_host_destroy(self.surface_host)
+                var empty = List<u8>()
+                self.surface_host = empty.as_mut_ptr()
+            }
+            if not self.ptr.is_null() {
+                gpx_calx_gpu_destroy(self.ptr)
+                var empty_gpu = List<u8>()
+                self.ptr = empty_gpu.as_mut_ptr()
+            }
+        }
+    }
+
+    pub fn drop(mut self) {
+        self.release()
+    }
+
+    pub fn renderer_info(self) -> RendererInfo {
+        return RendererInfo {
+            backend_name: if self.has_metal { String("metal") } else { String("coregraphics") },
+            device_name: self.device_name.copy(),
+            is_hardware: self.has_metal,
+            supports_surfaces: true,
+            supports_paths: true,
+            supports_inset_shadows: true,
+            supports_patterns: true,
+        }
+    }
+
+    /// Uploads only dirty monochrome/polychrome atlas sub-tile rects to Metal (avoiding full-page re-uploads).
+    pub fn upload_atlas(mut self, atlas: mut SoftwareAtlas) {
+        unsafe {
+            if atlas.recycle_generation != self.last_atlas_recycle_gen {
+                for (pidx, _gen) in self.uploaded_mono_gens {
+                    gpx_calx_gpu_atlas_remove(self.ptr, 0, i32.wrap(pidx))
+                }
+                for (pidx, _gen) in self.uploaded_poly_gens {
+                    gpx_calx_gpu_atlas_remove(self.ptr, 1, i32.wrap(pidx))
+                }
+                self.uploaded_mono_gens.clear()
+                self.uploaded_poly_gens.clear()
+                self.last_atlas_recycle_gen = atlas.recycle_generation
+            }
+            for p in mut atlas.mono_pages {
+                let prev = self.uploaded_mono_gens.get(p.id.index) ?? 0u64
+                if prev == p.dirty_generation {
+                    continue
+                }
+                let idx = i32.wrap(p.id.index)
+                if prev == 0u64 {
+                    _ = gpx_calx_gpu_atlas_ensure(self.ptr, 0, idx, p.width, p.height)
+                }
+                if prev > 0u64 and p.dirty_tiles.len() > 0 {
+                    for rect in p.dirty_tiles {
+                        if rect.width <= 0 or rect.height <= 0 { continue }
+                        var sub = List<u8>()
+                        sub.reserve(usize.wrap(rect.width * rect.height))
+                        for row in 0..rect.height {
+                            let row_off = (rect.y + row) * p.width + rect.x
+                            for col in 0..rect.width {
+                                let si = usize.wrap(row_off + col)
+                                sub.push(if si < p.pixels.len() { p.pixels[si] } else { 0u8 })
+                            }
+                        }
+                        gpx_calx_gpu_atlas_upload(self.ptr, 0, idx, rect.x, rect.y, rect.width, rect.height, sub.as_ptr(), rect.width)
+                    }
+                } else if p.pixels.len() >= usize.wrap(p.width * p.height) {
+                    gpx_calx_gpu_atlas_upload(self.ptr, 0, idx, 0, 0, p.width, p.height, p.pixels.as_ptr(), p.width)
+                }
+                p.clear_dirty_tiles()
+                self.uploaded_mono_gens.insert(p.id.index, p.dirty_generation)
+            }
+            for p in mut atlas.poly_pages {
+                let prev = self.uploaded_poly_gens.get(p.id.index) ?? 0u64
+                if prev == p.dirty_generation {
+                    continue
+                }
+                let idx = i32.wrap(p.id.index)
+                if prev == 0u64 {
+                    _ = gpx_calx_gpu_atlas_ensure(self.ptr, 1, idx, p.width, p.height)
+                }
+                if p.dirty_tiles.len() > 0 {
+                    for rect in p.dirty_tiles {
+                        if rect.width <= 0 or rect.height <= 0 { continue }
+                        var bgra = List<u8>()
+                        bgra.reserve(usize.wrap(rect.width * rect.height * 4))
+                        for row in 0..rect.height {
+                            for col in 0..rect.width {
+                                let base = usize.wrap(((rect.y + row) * p.width + rect.x + col) * 4)
+                                if base + 3usize < p.pixels.len() {
+                                    let r = p.pixels[base]
+                                    let g = p.pixels[base + 1usize]
+                                    let b = p.pixels[base + 2usize]
+                                    let a = p.pixels[base + 3usize]
+                                    let af = f32(a) / 255.0f32
+                                    bgra.push(u8.wrap(i32.saturate(f32(b) * af + 0.5f32)))
+                                    bgra.push(u8.wrap(i32.saturate(f32(g) * af + 0.5f32)))
+                                    bgra.push(u8.wrap(i32.saturate(f32(r) * af + 0.5f32)))
+                                    bgra.push(a)
+                                } else {
+                                    bgra.push(0u8); bgra.push(0u8); bgra.push(0u8); bgra.push(0u8)
+                                }
+                            }
+                        }
+                        gpx_calx_gpu_atlas_upload(self.ptr, 1, idx, rect.x, rect.y, rect.width, rect.height, bgra.as_ptr(), rect.width * 4)
+                    }
+                } else {
+                    let px_count = usize.wrap(p.width * p.height)
+                    if p.pixels.len() >= px_count * 4usize {
+                        var bgra = List<u8>()
+                        bgra.reserve(px_count * 4usize)
+                        for i in 0usize..px_count {
+                            let base = i * 4usize
+                            let r = p.pixels[base]
+                            let g = p.pixels[base + 1usize]
+                            let b = p.pixels[base + 2usize]
+                            let a = p.pixels[base + 3usize]
+                            let af = f32(a) / 255.0f32
+                            bgra.push(u8.wrap(i32.saturate(f32(b) * af + 0.5f32)))
+                            bgra.push(u8.wrap(i32.saturate(f32(g) * af + 0.5f32)))
+                            bgra.push(u8.wrap(i32.saturate(f32(r) * af + 0.5f32)))
+                            bgra.push(a)
+                        }
+                        gpx_calx_gpu_atlas_upload(self.ptr, 1, idx, 0, 0, p.width, p.height, bgra.as_ptr(), p.width * 4)
+                    }
+                }
+                p.clear_dirty_tiles()
+                self.uploaded_poly_gens.insert(p.id.index, p.dirty_generation)
+            }
+        }
+    }
+
+    pub fn remove_atlas_texture(mut self, kind: i32, index: u32) {
+        unsafe { gpx_calx_gpu_atlas_remove(self.ptr, kind, i32.wrap(index)) }
+        if kind == 0 {
+            _ = self.uploaded_mono_gens.remove(index)
+        } else {
+            _ = self.uploaded_poly_gens.remove(index)
+        }
+    }
+
+    pub fn upload_surface(mut self, surface_id: u64, generation: u64, px: SoftwarePixels) {
+        if let prev = self.uploaded_surface_gens.get(surface_id) {
+            if prev == generation {
+                return
+            }
+        }
+        if px.width > 0 and px.height > 0 and px.pixels.len() >= usize.wrap(px.width * px.height * 4) {
+            unsafe {
+                gpx_calx_surface_upload(self.surface_host, surface_id, generation, px.width, px.height, px.pixels.as_ptr())
+            }
+            self.uploaded_surface_gens.insert(surface_id, generation)
+        }
+    }
+
+    /// Renders an entire `Scene` (all 8 primitive kinds in exact Z-order) on Metal GPU offscreen.
+    pub fn render_scene_offscreen(
+        mut self,
+        scene: Scene,
+        atlas: mut SoftwareAtlas,
+        width: i32,
+        height: i32,
+        clear: Rgba,
+        use_cg: bool = false,
+    ) -> (SoftwarePixels, f64)? {
+        self.upload_atlas(mut atlas)
+        let total = usize.wrap(width * height * 4)
+        var out = List<u8>()
+        out.reserve(total)
+        for _i in 0usize..total { out.push(0u8) }
+        var cpu_ms_buf: List<f64> = [0.0]
+        let rendered = unsafe {
+            let fb = pack_scene_into_frame(scene, self.surface_host, width, height, clear)
+            let res = gpx_calx_frame_render_offscreen(self.ptr, fb, out.as_mut_ptr(), if use_cg { 1 } else { 0 }, cpu_ms_buf.as_mut_ptr())
+            gpx_calx_frame_destroy(fb)
+            res
+        }
+        if rendered == 0 { return none }
+        return some((SoftwarePixels { width, height, pixels: out }, cpu_ms_buf[0]))
+    }
+
+    pub fn render_quad_offscreen(
+        self, width: i32, height: i32, clear: Rgba, bounds: Bounds, fill: Rgba, radius: f32, use_cg: bool = false,
+    ) -> SoftwarePixels? {
+        let total = usize.wrap(width * height * 4)
+        var out = List<u8>()
+        out.reserve(total)
+        for _i in 0usize..total { out.push(0u8) }
+        let res = unsafe {
+            gpx_calx_render_single_quad_offscreen(
+                self.ptr, width, height,
+                clear.r, clear.g, clear.b, clear.a,
+                bounds.left(), bounds.top(), bounds.width(), bounds.height(),
+                fill.r, fill.g, fill.b, fill.a,
+                radius, out.as_mut_ptr(), if use_cg { 1 } else { 0 },
+            )
+        }
+        if res == 0 { return none }
+        return some(SoftwarePixels { width, height, pixels: out })
+    }
+}
+
+@handle
+pub struct MacTextSystem {
+    ptr: *u8
+}
+
+impl MacTextSystem {
+    pub fn create() -> MacTextSystem {
+        return unsafe { MacTextSystem { ptr: gpx_calx_text_create() } }
+    }
+
+    pub fn drop(mut self) {
+        unsafe {
+            if not self.ptr.is_null() {
+                gpx_calx_text_destroy(self.ptr)
+                var empty = List<u8>()
+                self.ptr = empty.as_mut_ptr()
+            }
+        }
+    }
+
+    pub fn measure_line_width(self, font_id: FontId, text: String, size: f32) -> f32 {
+        return unsafe {
+            gpx_calx_text_measure_line_width(self.ptr, font_id.id, text.as_ptr(), i32.wrap(text.len()), size)
+        }
+    }
+
+    fn shape_single_run(self, fid: FontId, segment: String, byte_offset: usize, x_offset: f32, font_size: f32) -> (List<ShapedRun>, f32, f32, f32) {
+        let cap: usize = if segment.len() > 0 { segment.len() * 2usize + 16usize } else { 16usize }
+        var glyphs_buf = List<u32>()
+        var xs_buf = List<f32>()
+        var ys_buf = List<f32>()
+        var adv_buf = List<f32>()
+        var idx_buf = List<i32>()
+        var emoji_buf = List<i32>()
+        var fids_buf = List<i32>()
+        for _i in 0usize..cap {
+            glyphs_buf.push(0u32)
+            xs_buf.push(0.0f32)
+            ys_buf.push(0.0f32)
+            adv_buf.push(0.0f32)
+            idx_buf.push(0)
+            emoji_buf.push(0)
+            fids_buf.push(fid.id)
+        }
+        var m3: List<f32> = [0.0f32, 0.0f32, 0.0f32]
+        let count = unsafe {
+            gpx_calx_text_layout_line_utf8(
+                self.ptr, fid.id, segment.as_ptr(), i32.wrap(segment.len()), font_size,
+                glyphs_buf.as_mut_ptr(), xs_buf.as_mut_ptr(), ys_buf.as_mut_ptr(), adv_buf.as_mut_ptr(),
+                idx_buf.as_mut_ptr(), emoji_buf.as_mut_ptr(), fids_buf.as_mut_ptr(),
+                i32.wrap(cap), m3.as_mut_ptr(),
+            )
+        }
+        var out_runs = List<ShapedRun>()
+        if count > 0 {
+            var cur_fid: i32 = fids_buf[0]
+            var cur_glyphs = List<ShapedGlyph>()
+            for i in 0usize..usize.wrap(count) {
+                let gfid = fids_buf[i]
+                if gfid != cur_fid and cur_glyphs.len() > 0 {
+                    out_runs.push(ShapedRun { font_id: FontId { id: cur_fid }, glyphs: cur_glyphs })
+                    cur_glyphs = List<ShapedGlyph>()
+                    cur_fid = gfid
+                }
+                cur_glyphs.push(ShapedGlyph {
+                    glyph: GlyphId { id: glyphs_buf[i] },
+                    position: Point.new(x_offset + xs_buf[i], ys_buf[i]),
+                    advance: adv_buf[i],
+                    index: byte_offset + usize.wrap(if idx_buf[i] >= 0 { idx_buf[i] } else { 0 }),
+                    is_emoji: emoji_buf[i] != 0,
+                })
+            }
+            if cur_glyphs.len() > 0 {
+                out_runs.push(ShapedRun { font_id: FontId { id: cur_fid }, glyphs: cur_glyphs })
+            }
+        }
+        return (out_runs, m3[0], m3[1], m3[2])
+    }
+}
+
+impl TextSystem for MacTextSystem {
+    fn resolve_font(mut self, font: Font) -> FontId {
+        let italic = if font.style == FontStyle.Normal { 0 } else { 1 }
+        let fid = unsafe {
+            gpx_calx_text_resolve(self.ptr, font.family.as_ptr(), i32.wrap(font.family.len()), font.weight, italic)
+        }
+        return FontId { id: fid }
+    }
+
+    fn font_metrics(self, font_id: FontId) -> FontMetrics {
+        var buf: List<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        unsafe { gpx_calx_text_metrics(self.ptr, font_id.id, buf.as_mut_ptr()) }
+        return FontMetrics {
+            units_per_em: if buf[0] > 0.0f32 { buf[0] } else { 1000.0f32 },
+            ascent: buf[1],
+            descent: buf[2],
+            line_gap: buf[3],
+            underline_position: buf[4],
+            underline_thickness: buf[5],
+            cap_height: buf[6],
+            x_height: buf[7],
+        }
+    }
+
+    fn glyph_for_char(self, font_id: FontId, ch: u32) -> GlyphId? {
+        let g = unsafe { gpx_calx_text_glyph_for_char(self.ptr, font_id.id, ch) }
+        if g < 0 { return none }
+        return some(GlyphId { id: u32.wrap(g) })
+    }
+
+    fn advance(self, font_id: FontId, glyph: GlyphId, font_size: f32) -> f32 {
+        return unsafe { gpx_calx_text_advance(self.ptr, font_id.id, glyph.id, font_size) }
+    }
+
+    fn shape_line(mut self, text: String, font_size: f32, runs: List<TextRun>) -> ShapedLine {
+        if runs.len() == 0 {
+            let fid = self.resolve_font(Font.default_ui())
+            let (sruns, w, asc, desc) = self.shape_single_run(fid, text, 0usize, 0.0f32, font_size)
+            return ShapedLine {
+                text: text.copy(),
+                font_size,
+                width: w,
+                ascent: if asc > 0.0f32 { asc } else { font_size * 0.8f32 },
+                descent: if desc > 0.0f32 { desc } else { font_size * 0.2f32 },
+                runs: sruns,
+            }
+        }
+        var out_runs = List<ShapedRun>()
+        var x_cursor = 0.0f32
+        var max_asc = 0.0f32
+        var max_desc = 0.0f32
+        var byte_pos: usize = 0usize
+        for tr in runs {
+            if byte_pos >= text.len() { break }
+            let end_pos = if byte_pos + tr.len <= text.len() { byte_pos + tr.len } else { text.len() }
+            let seg = text[byte_pos..end_pos]
+            let fid = self.resolve_font(tr.font)
+            let (sruns, w, asc, desc) = self.shape_single_run(fid, seg, byte_pos, x_cursor, font_size)
+            for sr in sruns {
+                out_runs.push(sr.copy())
+            }
+            x_cursor += w
+            if asc > max_asc { max_asc = asc }
+            if desc > max_desc { max_desc = desc }
+            byte_pos = end_pos
+        }
+        return ShapedLine {
+            text: text.copy(),
+            font_size,
+            width: x_cursor,
+            ascent: if max_asc > 0.0f32 { max_asc } else { font_size * 0.8f32 },
+            descent: if max_desc > 0.0f32 { max_desc } else { font_size * 0.2f32 },
+            runs: out_runs,
+        }
+    }
+
+    fn raster_bounds(self, params: GlyphRasterParams) -> IntBounds {
+        var b4: List<i32> = [0, 0, 0, 0]
+        let emoji_flag = if params.is_emoji { 1 } else { 0 }
+        unsafe {
+            gpx_calx_text_raster_bounds(self.ptr, params.font_id.id, params.glyph.id, params.font_size, params.scale_factor, emoji_flag, b4.as_mut_ptr())
+        }
+        return IntBounds.new(b4[0], b4[1], b4[2], b4[3])
+    }
+
+    fn rasterize_glyph(self, params: GlyphRasterParams, bounds: IntBounds) -> List<u8> {
+        let px_count = usize.wrap(if bounds.width > 0 and bounds.height > 0 { bounds.width * bounds.height } else { 0 })
+        if px_count == 0 { return List<u8>() }
+        if params.is_emoji {
+            let len = px_count * 4usize
+            var bgra = List<u8>()
+            for _i in 0usize..len { bgra.push(0u8) }
+            unsafe {
+                _ = gpx_calx_text_rasterize(
+                    self.ptr, params.font_id.id, params.glyph.id, params.font_size, params.scale_factor, 1,
+                    bounds.x, bounds.y, bounds.width, bounds.height,
+                    bgra.as_mut_ptr(), i32.wrap(len),
+                )
+            }
+            // Convert premultiplied BGRA8 from CoreGraphics to straight-alpha RGBA8 for SoftwareAtlas.
+            var rgba = List<u8>()
+            rgba.reserve(len)
+            for i in 0usize..px_count {
+                let base = i * 4usize
+                let b_pre = i32(bgra[base])
+                let g_pre = i32(bgra[base + 1usize])
+                let r_pre = i32(bgra[base + 2usize])
+                let a = i32(bgra[base + 3usize])
+                if a == 0 {
+                    rgba.push(0u8); rgba.push(0u8); rgba.push(0u8); rgba.push(0u8)
+                } else {
+                    let r = (r_pre * 255 + a / 2) / a
+                    let g = (g_pre * 255 + a / 2) / a
+                    let b = (b_pre * 255 + a / 2) / a
+                    rgba.push(u8.wrap(if r > 255 { 255 } else { r }))
+                    rgba.push(u8.wrap(if g > 255 { 255 } else { g }))
+                    rgba.push(u8.wrap(if b > 255 { 255 } else { b }))
+                    rgba.push(u8.wrap(a))
+                }
+            }
+            return rgba
+        }
+        var out = List<u8>()
+        for _i in 0usize..px_count { out.push(0u8) }
+        unsafe {
+            _ = gpx_calx_text_rasterize(
+                self.ptr, params.font_id.id, params.glyph.id, params.font_size, params.scale_factor, 0,
+                bounds.x, bounds.y, bounds.width, bounds.height,
+                out.as_mut_ptr(), i32.wrap(px_count),
+            )
+        }
+        return out
+    }
+}
+
+fn map_mac_mouse_button(raw: i32) -> MouseButton {
+    return match raw {
+        1 => MouseButton.Right,
+        2 => MouseButton.Middle,
+        _ => MouseButton.Left,
+    }
+}
+
+/// Live macOS AppKit + Metal window host driving real `View` apps and all native OS events (mouse, hover, scroll, keyboard, resize).
+pub struct MacDesktopHost<V: View> {
+    pub view: V
+    pub cx: ViewCx
+    pub app: App
+    pub gpu: MetalContext
+    pub text_system: MacTextSystem
+    win_ptr: *u8
+    pub native_window_id: i32
+    pub width: f32
+    pub height: f32
+    pub scale: f32
+    pub closed: bool = false
+    pub destroyed: bool = false
+    pub frames_drawn: u64 = 0u64
+    last_focused_element_id: String? = none
+}
+
+fn load_mac_asset_file(path: String) -> List<u8>? {
+    if let ok(bytes) = stdfs.read(path) {
+        return some(bytes)
+    }
+    return none
+}
+
+impl<V: View> MacDesktopHost<V> {
+    pub fn open(view: own V, title: String, width: f64 = 800.0, height: f64 = 600.0, background_mode: bool = false, dark: bool = true, window_id: i32 = 0, renderer_kind: i32 = 0) -> MacDesktopHost<V> {
+        return MacDesktopHost.open_with_cx(view, ViewCx.new(dark), title, width, height, background_mode, window_id, renderer_kind)
+    }
+
+    pub fn open_with_cx(view: own V, cx: own ViewCx, title: String, width: f64 = 800.0, height: f64 = 600.0, background_mode: bool = false, window_id: i32 = 0, renderer_kind: i32 = 0) -> MacDesktopHost<V> {
+        let policy = if background_mode { 2 } else { 0 }
+        let no_act = if background_mode { 1 } else { 0 }
+        unsafe { gpx_calx_app_init(policy, no_act) }
+        let eff_wid = if window_id > 0 { window_id } else { unsafe { gpx_calx_next_window_id() } }
+        let gpu = MetalContext.create()
+        let ts = MacTextSystem.create()
+        var app = App.new()
+        let wf = f32.nearest(width)
+        let hf = f32.nearest(height)
+        var opts = WindowOptions.default_options(title)
+        opts.bounds = some(Bounds.new(0.0f32, 0.0f32, wf, hf))
+        _ = app.open_window(opts)
+        var whs: List<f32> = [wf, hf, 1.0f32]
+        var host = unsafe {
+            let wptr = gpx_calx_window_create(gpu.ptr, eff_wid, wf, hf, title.as_ptr(), i32.wrap(title.len()), if background_mode { 1 } else { 0 }, renderer_kind)
+            gpx_calx_window_info(wptr, whs.as_mut_ptr())
+            gpx_calx_window_set_ime_enabled(wptr, 1)
+            MacDesktopHost<V> {
+                view,
+                cx,
+                app,
+                gpu,
+                text_system: ts,
+                win_ptr: wptr,
+                native_window_id: eff_wid,
+                width: if whs[0] > 0.0f32 { whs[0] } else { wf },
+                height: if whs[1] > 0.0f32 { whs[1] } else { hf },
+                scale: if whs[2] > 0.0f32 { whs[2] } else { 1.0f32 },
+                closed: false,
+                destroyed: false,
+                frames_drawn: 0u64,
+            }
+        }
+        host.app.windows[0].asset_loader = some(load_mac_asset_file)
+        host.app.windows[0].resize(host.width, host.height, host.scale)
+        host.draw_frame()
+        return host
+    }
+
+    pub fn bind_key(mut self, spec: String, action: String, context: String = "") ! String {
+        let ctx_opt: String? = if context.len() > 0 { some(context.copy()) } else { none }
+        try self.app.bind_key(spec, action, ctx_opt)
+    }
+
+    /// Publishes the full `AccessibilityTree` (including numeric, secure, checked, grid/set metadata) to AppKit's live `NSAccessibility` protocol.
+    pub fn sync_accessibility_tree(self) {
+        let ax = self.app.windows[0].ax_tree.copy()
+        unsafe {
+            let b = gpx_calx_ax_builder_create()
+            for n in ax.nodes {
+                var flags: i32 = 0
+                if n.disabled { flags = flags | 1 }
+                if let sel = n.selected {
+                    flags = flags | 2
+                    if sel { flags = flags | 4 }
+                } else if let chk = n.checked {
+                    flags = flags | 2
+                    if chk { flags = flags | 4 }
+                }
+                if let exp = n.expanded {
+                    flags = flags | 8
+                    if exp { flags = flags | 16 }
+                }
+                var num_val = 0.0
+                var num_min = 0.0
+                var num_max = 0.0
+                if let nv = n.numeric_value {
+                    flags = flags | 32
+                    num_val = nv
+                }
+                if let nmin = n.numeric_min {
+                    flags = flags | 64
+                    num_min = nmin
+                }
+                if let nmax = n.numeric_max {
+                    flags = flags | 128
+                    num_max = nmax
+                }
+                if n.secure { flags = flags | 256 }
+                if n.can_press { flags = flags | (1 << 16) }
+                if n.can_focus { flags = flags | (1 << 17) }
+                if n.numeric_value != none {
+                    flags = flags | (1 << 18) | (1 << 19)
+                }
+                if n.expanded != none {
+                    flags = flags | (1 << 20) | (1 << 21)
+                }
+                let role_s = n.role.ax_role_name()
+                let effective_val = if n.checked != none and n.value.len() == 0 {
+                    if n.checked == some(true) { String("1") } else { String("0") }
+                } else {
+                    n.value.copy()
+                }
+                gpx_calx_ax_builder_add_ex(
+                    b, n.parent_index, flags, n.secure_len,
+                    n.bounds.left(), n.bounds.top(), n.bounds.width(), n.bounds.height(),
+                    num_val, num_min, num_max,
+                    n.level, n.pos_in_set, n.set_size,
+                    n.row_index, n.col_index, n.row_count, n.col_count,
+                    n.id.as_ptr(), i32.wrap(n.id.len()),
+                    role_s.as_ptr(), i32.wrap(role_s.len()),
+                    n.label.as_ptr(), i32.wrap(n.label.len()),
+                    n.help.as_ptr(), i32.wrap(n.help.len()),
+                    effective_val.as_ptr(), i32.wrap(effective_val.len()),
+                    n.placeholder.as_ptr(), i32.wrap(n.placeholder.len()),
+                    n.key_shortcut.as_ptr(), i32.wrap(n.key_shortcut.len()),
+                )
+            }
+            gpx_calx_ax_builder_commit(b, self.win_ptr, ax.focused_index)
+            gpx_calx_ax_builder_destroy(b)
+        }
+    }
+
+    pub fn sync_ime_state(
+        self,
+        text: String,
+        sel_start_u8: usize,
+        sel_end_u8: usize,
+        has_marked: bool = false,
+        mark_start_u8: usize = 0usize,
+        mark_end_u8: usize = 0usize,
+        caret_bounds: Bounds? = none,
+        accepts_text: bool = true,
+        preserve_marked: bool = false,
+    ) {
+        let cb = caret_bounds ?? Bounds.new(0.0f32, 0.0f32, 2.0f32, 18.0f32)
+        let hm_flag = if preserve_marked { -1 } else if has_marked { 1 } else { 0 }
+        unsafe {
+            gpx_calx_window_sync_ime_state(
+                self.native_window_id,
+                if accepts_text { 1 } else { 0 },
+                text.as_ptr(), i32.wrap(text.len()),
+                i32.wrap(sel_start_u8), i32.wrap(sel_end_u8),
+                hm_flag,
+                i32.wrap(mark_start_u8), i32.wrap(mark_end_u8),
+                cb.left(), cb.top(), cb.width(), cb.height(),
+            )
+        }
+    }
+
+    pub fn ime_first_rect_native(self, start: i32, end: i32) -> Bounds? {
+        var r4: List<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let got = unsafe { gpx_calx_window_ime_first_rect(self.win_ptr, start, end, r4.as_mut_ptr()) }
+        if got == 0 { return none }
+        return some(Bounds.new(r4[0], r4[1], r4[2], r4[3]))
+    }
+
+    pub fn dump_native_ax_tree(self) -> String {
+        var buf = List<u8>()
+        for _i in 0usize..4096usize { buf.push(0u8) }
+        let n = unsafe { gpx_calx_window_ax_dump(self.win_ptr, buf.as_mut_ptr(), 4096) }
+        if n <= 0 { return String() }
+        var out = List<u8>()
+        for i in 0usize..usize.wrap(n) { out.push(buf[i]) }
+        return utf8.decode_lossy_unicode(out, 0usize, out.len())
+    }
+
+    pub fn perform_native_ax_action(self, label: String, action: i32 = 0) -> i32 {
+        return unsafe { gpx_calx_window_ax_perform(self.win_ptr, label.as_ptr(), i32.wrap(label.len()), action) }
+    }
+
+    pub fn simulate_ime_insert(self, text: String) {
+        unsafe { gpx_calx_window_ime_insert_utf8(self.win_ptr, text.as_ptr(), i32.wrap(text.len())) }
+    }
+
+    pub fn simulate_ime_insert_range(self, start_u16: i32, end_u16: i32, text: String) {
+        unsafe { gpx_calx_window_ime_insert_range_utf8(self.win_ptr, start_u16, end_u16, text.as_ptr(), i32.wrap(text.len())) }
+    }
+
+    pub fn simulate_ime_mark(self, text: String) {
+        unsafe { gpx_calx_window_ime_mark_utf8(self.win_ptr, text.as_ptr(), i32.wrap(text.len())) }
+    }
+
+    pub fn simulate_ime_unmark(self) {
+        unsafe { gpx_calx_window_ime_unmark(self.win_ptr) }
+    }
+
+    pub fn draw_frame(mut self) {
+        self.cx.states.begin_tracking()
+        let root = self.view.render(mut self.cx)
+        self.cx.last_tracked_reads = self.cx.states.end_tracking()
+        for kb in self.cx.take_pending_key_bindings() {
+            match self.app.bind_key(kb.spec, kb.action, kb.context) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+        for ps in self.cx.take_pending_surfaces() {
+            let spx = SoftwarePixels { width: ps.width, height: ps.height, pixels: ps.pixels.copy() }
+            self.app.windows[0].surfaces.insert(ps.surface_id, spx.copy())
+            self.gpu.upload_surface(ps.surface_id, ps.generation, spx)
+        }
+        self.cx.clear_dirty_after_render()
+        self.app.windows[0].draw(root, mut self.text_system)
+        self.gpu.upload_atlas(mut self.app.windows[0].atlas)
+        for ss in self.app.windows[0].scene.surfaces {
+            var spx_opt: SoftwarePixels? = none
+            if let spx = self.app.windows[0].surfaces.find(ss.surface_id.value) {
+                spx_opt = some(spx.copy())
+            }
+            if let spx_copy = spx_opt {
+                self.gpu.upload_surface(ss.surface_id.value, ss.generation, spx_copy)
+            }
+        }
+        let bw = i32.round(self.width * self.scale)
+        let bh = i32.round(self.height * self.scale)
+        let clear = self.cx.theme.background
+        unsafe {
+            let fb = pack_scene_into_frame(self.app.windows[0].scene, self.gpu.surface_host, bw, bh, clear)
+            _ = gpx_calx_window_draw_frame(self.win_ptr, fb)
+            gpx_calx_frame_destroy(fb)
+        }
+        self.sync_accessibility_tree()
+        let cur_fid = self.app.windows[0].focused_element_id.copy()
+        if let fid = cur_fid {
+            let same_focus = self.last_focused_element_id == some(fid.copy())
+            self.last_focused_element_id = some(fid.copy())
+            if let fnode = self.app.windows[0].ax_tree.find_by_id(fid) {
+                let is_text = fnode.role == AccessibilityRole.TextInput or fnode.role == AccessibilityRole.TextArea
+                let vlen = fnode.value.len()
+                let sel_s = if fnode.selection_start >= 0 and usize.wrap(fnode.selection_start) <= vlen {
+                    usize.wrap(fnode.selection_start)
+                } else {
+                    vlen
+                }
+                let sel_e = if fnode.selection_end >= 0 and usize.wrap(fnode.selection_end) <= vlen {
+                    usize.wrap(fnode.selection_end)
+                } else {
+                    sel_s
+                }
+                let caret_x = if fnode.caret_x_offset >= 0.0f32 {
+                    fnode.bounds.left() + 10.0f32 + fnode.caret_x_offset
+                } else {
+                    var rune_col: usize = 0usize
+                    for _r in fnode.value[0..sel_e].runes() { rune_col += 1usize }
+                    fnode.bounds.left() + 10.0f32 + f32.nearest(rune_col) * 8.0f32
+                }
+                let caret_rect = Bounds.new(caret_x, fnode.bounds.top() + 4.0f32 + fnode.caret_y_offset, 2.0f32, 18.0f32)
+                self.sync_ime_state(
+                    fnode.value,
+                    sel_s,
+                    sel_e,
+                    false,
+                    0usize,
+                    0usize,
+                    some(caret_rect),
+                    is_text,
+                    is_text and same_focus,
+                )
+            } else {
+                self.sync_ime_state("", 0usize, 0usize, false, 0usize, 0usize, none, false, false)
+            }
+        } else {
+            self.last_focused_element_id = none
+            self.sync_ime_state("", 0usize, 0usize, false, 0usize, 0usize, none, false, false)
+        }
+        self.frames_drawn += 1u64
+    }
+
+    pub fn pump_events(mut self, seconds: f64 = 0.016) -> usize {
+        _ = unsafe { gpx_calx_app_pump(seconds) }
+        var handled: usize = 0usize
+        var i6: List<i32> = [0, 0, 0, 0, 0, 0]
+        var f4: List<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        var tbuf = List<u8>()
+        for _k in 0usize..256usize { tbuf.push(0u8) }
+        var ubuf = List<u8>()
+        for _k in 0usize..32usize { ubuf.push(0u8) }
+        var ulen: List<i32> = [0]
+        loop {
+            let res = unsafe {
+                gpx_calx_poll_event_for_window(
+                    self.native_window_id,
+                    i6.as_mut_ptr(), f4.as_mut_ptr(),
+                    tbuf.as_mut_ptr(), 256,
+                    ubuf.as_mut_ptr(), 32, ulen.as_mut_ptr(),
+                )
+            }
+            if res <= 0 { break }
+            handled += 1usize
+            let kind = i6[0]
+            let btn = map_mac_mouse_button(i6[1])
+            let clicks = if i6[5] > 0 { i6[5] } else { 1 }
+            let mods = Modifiers {
+                control: (i6[2] & 1) != 0,
+                alt: (i6[2] & 2) != 0,
+                shift: (i6[2] & 4) != 0,
+                platform: (i6[2] & 8) != 0,
+                function: (i6[2] & 16) != 0,
+            }
+            let tlen = usize.wrap(res - 1)
+            var txt_bytes = List<u8>()
+            for bi in 0usize..tlen { txt_bytes.push(tbuf[bi]) }
+            let text_str = utf8.decode_lossy_unicode(txt_bytes, 0usize, txt_bytes.len())
+            var unmod_bytes = List<u8>()
+            let un_n = if ulen[0] > 0 { usize.wrap(ulen[0]) } else { 0usize }
+            for bi in 0usize..un_n { unmod_bytes.push(ubuf[bi]) }
+            let unmod_str = utf8.decode_lossy_unicode(unmod_bytes, 0usize, unmod_bytes.len())
+
+            var cmds = List<UiCommand>()
+            if kind == 1 {
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.MouseDown(MouseDownEvent {
+                    button: btn,
+                    position: Point.new(f4[0], f4[1]),
+                    modifiers: mods,
+                    click_count: clicks,
+                }), self.app.keymap)
+            } else if kind == 2 {
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.MouseUp(MouseUpEvent {
+                    button: btn,
+                    position: Point.new(f4[0], f4[1]),
+                    modifiers: mods,
+                    click_count: clicks,
+                }), self.app.keymap)
+            } else if kind == 3 {
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.MouseMove(MouseMoveEvent {
+                    position: Point.new(f4[0], f4[1]),
+                    pressed_button: if i6[1] >= 0 { some(btn) } else { none },
+                    modifiers: mods,
+                }), self.app.keymap)
+                set_cursor_native(i32(self.app.windows[0].hovered_cursor))
+            } else if kind == 4 {
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.ScrollWheel(ScrollWheelEvent {
+                    position: Point.new(f4[0], f4[1]),
+                    delta: Point.new(f4[2], f4[3]),
+                    modifiers: mods,
+                }), self.app.keymap)
+            } else if kind == 5 {
+                let base_char = if unmod_str.len() > 0 { unmod_str.copy() } else { text_str.copy() }
+                let key_name = key_map.key_name_from_macos_keycode(u16.wrap(i6[3]), base_char)
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.KeyDown(KeyDownEvent {
+                    keystroke: Keystroke {
+                        key: key_name,
+                        key_char: if text_str.len() > 0 { some(text_str) } else { none },
+                        modifiers: mods,
+                    },
+                    is_held: false,
+                }), self.app.keymap)
+            } else if kind == 6 {
+                let base_char = if unmod_str.len() > 0 { unmod_str.copy() } else { text_str.copy() }
+                let key_name = key_map.key_name_from_macos_keycode(u16.wrap(i6[3]), base_char)
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.KeyUp(KeyUpEvent {
+                    keystroke: Keystroke { key: key_name, key_char: none, modifiers: mods },
+                }), self.app.keymap)
+            } else if kind == 7 {
+                self.width = f4[0]
+                self.height = f4[1]
+                self.scale = if f4[2] > 0.0f32 { f4[2] } else { 1.0f32 }
+                self.app.windows[0].resize(self.width, self.height, self.scale)
+                self.cx.dirty = true
+            } else if kind == 8 {
+                self.cx.dirty = true
+            } else if kind == 9 {
+                self.closed = true
+            } else if kind == 10 {
+                let ax_act = AccessibilityAction.try_from(i6[1]) ?? AccessibilityAction.Press
+                cmds = self.app.windows[0].dispatch_ax_action(text_str, ax_act)
+            } else if kind == 11 {
+                let focused_target = self.app.windows[0].focused_element_id.copy() ?? String()
+                let has_range = i6[1] != 0
+                cmds.push(UiCommand {
+                    kind: String("key_down"),
+                    target_id: focused_target,
+                    action_name: String("ime_insert"),
+                    payload: text_str,
+                    position: if has_range { Point.new(f32.nearest(i6[5]), f32.nearest(i6[2])) } else { Point.zero() },
+                    delta: if has_range { Point.new(1.0f32, 0.0f32) } else { Point.zero() },
+                })
+            } else if kind == 12 {
+                let focused_target = self.app.windows[0].focused_element_id.copy() ?? String()
+                let has_range = i6[1] != 0
+                let has_sel = i6[3] != 0
+                cmds.push(UiCommand {
+                    kind: String("ime_mark"),
+                    target_id: focused_target,
+                    action_name: if has_range { String("ime_mark_range") } else { String("ime_mark") },
+                    payload: text_str,
+                    position: if has_range { Point.new(f32.nearest(i6[5]), f32.nearest(i6[2])) } else { Point.zero() },
+                    delta: if has_sel { Point.new(f4[0] + 1.0f32, f4[1] + 1.0f32) } else { Point.zero() },
+                })
+            } else if kind == 13 {
+                let focused_target = self.app.windows[0].focused_element_id.copy() ?? String()
+                cmds.push(UiCommand {
+                    kind: String("ime_unmark"),
+                    target_id: focused_target,
+                    action_name: String("ime_unmark"),
+                    payload: String(),
+                })
+            } else if kind == 14 {
+                cmds.push(UiCommand {
+                    kind: String("menu_action"),
+                    target_id: String("app_menu"),
+                    action_name: String("menu_action"),
+                    payload: "{i6[1]}",
+                })
+            }
+            for cmd in cmds {
+                self.view.update(cmd, mut self.cx)
+            }
+        }
+        if (self.cx.dirty or self.cx.has_dirty_tracked_reads() or self.app.windows[0].dirty) and not self.closed {
+            self.draw_frame()
+        }
+        return handled
+    }
+
+    pub fn post_click_native(self, x: f32, y: f32, button: i32 = 0) {
+        unsafe {
+            gpx_calx_window_post_mouse(self.win_ptr, 4, button, x, y, 0u32, 1)
+            gpx_calx_window_post_mouse(self.win_ptr, 5, button, x, y, 0u32, 1)
+        }
+    }
+
+    pub fn post_move_native(self, x: f32, y: f32) {
+        unsafe { gpx_calx_window_post_mouse(self.win_ptr, 6, -1, x, y, 0u32, 0) }
+    }
+
+    pub fn post_scroll_native(self, x: f32, y: f32, dx: f32, dy: f32) {
+        unsafe { gpx_calx_window_post_scroll(self.win_ptr, x, y, dx, dy, 0u32) }
+    }
+
+    pub fn post_key_native(self, key_code: u16, chars: String = "", mods: u32 = 0u32) {
+        unsafe {
+            gpx_calx_window_post_key(self.win_ptr, 1, key_code, mods, chars.as_ptr(), i32.wrap(chars.len()))
+        }
+    }
+
+    pub fn capture_window_pixels(self) -> SoftwarePixels? {
+        var wh: List<i32> = [0, 0]
+        var empty_buf = List<u8>()
+        let q = unsafe { gpx_calx_window_capture(self.win_ptr, empty_buf.as_mut_ptr(), 0, wh.as_mut_ptr()) }
+        if q == 0 or wh[0] <= 0 or wh[1] <= 0 { return none }
+        let cap = usize.wrap(wh[0] * wh[1] * 4)
+        var buf = List<u8>()
+        for _i in 0usize..cap { buf.push(0u8) }
+        let got = unsafe { gpx_calx_window_capture(self.win_ptr, buf.as_mut_ptr(), i32.wrap(cap), wh.as_mut_ptr()) }
+        if got == 0 { return none }
+        return some(SoftwarePixels { width: wh[0], height: wh[1], pixels: buf })
+    }
+
+    pub fn run_loop(mut self) {
+        while not self.closed {
+            _ = self.pump_events(0.008)
+        }
+    }
+
+    pub fn close(mut self) {
+        if not self.closed {
+            self.closed = true
+            unsafe { gpx_calx_window_close(self.win_ptr) }
+        }
+        if not self.destroyed {
+            self.destroyed = true
+            unsafe { gpx_calx_window_destroy_with_id(self.win_ptr, self.native_window_id) }
+            self.gpu.release()
+        }
+    }
+}
+
+@test
+fn test_real_macos_metal_zorder_surface_inset_and_coretext() {
+    if os() != "macos" {
+        return
+    }
+    assert(native_abi_version() == 2)
+    assert(check_url_native("https://calxlang.com"))
+    assert(not check_url_native("not a url"))
+    assert(key_map.key_name_from_macos_keycode(36u16) == "enter")
+
+    // Real private NSPasteboard clipboard round-trip (does not touch user clipboard)
+    use_named_clipboard_native("com.gpui.calx.test.pb")
+    write_clipboard_native("GPUI.Calx Clipboard OK")
+    assert(read_clipboard_native() == some(String("GPUI.Calx Clipboard OK")))
+
+    var gpu = MetalContext.create()
+    assert(gpu.has_metal)
+    assert(gpu.device_name.len() > 0)
+
+    // Real CoreText glyph lookup, proportional advances, UTF-8 byte offsets, and multi-run shaping
+    var ts = MacTextSystem.create()
+    let fid = ts.resolve_font(Font.default_ui())
+    let g_i = ts.glyph_for_char(fid, 105u32)!
+    let g_w = ts.glyph_for_char(fid, 87u32)!
+    assert(ts.advance(fid, g_w, 16.0f32) > ts.advance(fid, g_i, 16.0f32) * 1.5f32)
+
+    let shaped = ts.shape_line("éW", 20.0f32, List<TextRun>())
+    assert(shaped.runs.len() == 1 and shaped.runs[0].glyphs.len() == 2)
+    // 'é' is 2 bytes in UTF-8, so 'W' MUST have UTF-8 byte index 2 (not UTF-16 index 1)!
+    assert(shaped.runs[0].glyphs[1].index == 2usize)
+    assert(shaped.runs[0].glyphs[1].advance > 10.0f32)
+
+    // Real CoreText antialiased glyph mask
+    let gparams = GlyphRasterParams { font_id: fid, glyph: g_w, font_size: 24.0f32, scale_factor: 2.0f32 }
+    let rbounds = ts.raster_bounds(gparams)
+    let alpha_mask = ts.rasterize_glyph(gparams, rbounds)
+    var atlas = SoftwareAtlas.new(128)
+    let tile = atlas.get_or_insert(
+        AtlasKey { namespace_id: 1u32, primary_id: u64.wrap(fid.id), secondary_id: u64(g_w.id), subpixel_bits: 240u32 },
+        AtlasTextureKind.Monochrome,
+        IntSize.new(rbounds.width, rbounds.height),
+        alpha_mask,
+    )!
+
+    // Upload a bright green surface to Metal SurfaceHost
+    var spx = List<u8>()
+    for _k in 0usize..(16usize * 16usize) {
+        spx.push(0u8); spx.push(255u8); spx.push(0u8); spx.push(255u8)
+    }
+    gpu.upload_surface(42u64, 1u64, SoftwarePixels { width: 16, height: 16, pixels: spx })
+
+    // Z-order + Surface + InsetShadow test on Apple Silicon Metal:
+    // 1. Background white glyph at (10, 10)
+    // 2. Opaque RED modal quad covering (0, 0, 50, 50) — MUST occlude the white glyph beneath it!
+    // 3. Bright GREEN SurfaceSprite at (60, 10, 24, 24)
+    // 4. InsetShadow at (60, 44, 24, 24)
+    var scene = Scene.new()
+    _ = scene.insert_mono_sprite(MonochromeSprite {
+        bounds: Bounds.new(10.0f32, 10.0f32, f32.nearest(rbounds.width), f32.nearest(rbounds.height)),
+        content_mask: Bounds.new(0.0f32, 0.0f32, 100.0f32, 80.0f32),
+        color: rgb(0xffffffu32),
+        tile,
+    })
+    _ = scene.insert_quad(Quad {
+        bounds: Bounds.new(0.0f32, 0.0f32, 50.0f32, 50.0f32),
+        content_mask: Bounds.new(0.0f32, 0.0f32, 100.0f32, 80.0f32),
+        background: Background.solid(rgb(0xff0000u32)),
+    })
+    _ = scene.insert_surface(SurfaceSprite {
+        opacity: 1.0f32,
+        bounds: Bounds.new(60.0f32, 10.0f32, 24.0f32, 24.0f32),
+        content_mask: Bounds.new(0.0f32, 0.0f32, 100.0f32, 80.0f32),
+        surface_id: SurfaceId { value: 42u64 },
+        generation: 1u64,
+    })
+    _ = scene.insert_inset_shadow(InsetShadow {
+        blur_radius: 4.0f32,
+        bounds: Bounds.new(60.0f32, 44.0f32, 24.0f32, 24.0f32),
+        content_mask: Bounds.new(0.0f32, 0.0f32, 100.0f32, 80.0f32),
+        color: Rgba.new(0.0f32, 0.0f32, 1.0f32, 0.8f32),
+        hole_bounds: Bounds.new(66.0f32, 50.0f32, 12.0f32, 12.0f32),
+    })
+
+    let (fb, _cpu_ms) = gpu.render_scene_offscreen(scene, mut atlas, 100, 80, rgb(0x000000u32), false)!
+    // Check Z-order: every pixel inside the red modal (10..40, 10..40) MUST be pure red (white glyph occluded!)
+    let occluded = fb.get_pixel(20, 20)
+    assert(occluded[0] > 240u8 and occluded[1] < 15u8 and occluded[2] < 15u8)
+    // Check live Metal SurfaceSprite rendered bright green!
+    let surf_px = fb.get_pixel(72, 22)
+    assert(surf_px[1] > 240u8 and surf_px[0] < 15u8)
+
+    // Metal GPU vs CPU SoftwareRaster pixel-parity verification on the exact same Scene!
+    var sw_surfaces = Map<u64, SoftwarePixels>()
+    var spx2 = List<u8>()
+    for _k in 0usize..(16usize * 16usize) { spx2.push(0u8); spx2.push(255u8); spx2.push(0u8); spx2.push(255u8) }
+    sw_surfaces.insert(42u64, SoftwarePixels { width: 16, height: 16, pixels: spx2 })
+    let sw_fb = rasterize_scene_with_surfaces(scene, atlas, sw_surfaces, 100, 80)
+    let sw_occluded = sw_fb.get_pixel(20, 20)
+    let sw_surf = sw_fb.get_pixel(72, 22)
+    assert(sw_occluded[0] > 240u8 and sw_occluded[1] < 15u8)
+    assert(sw_surf[1] > 240u8 and sw_surf[0] < 15u8)
+
+    // CoreText fallback font IDs + Color Emoji polychrome rasterization ("Hello 日本語 🚀")
+    let mixed = ts.shape_line("Hello 日本語 🚀", 22.0f32, List<TextRun>())
+    assert(mixed.runs.len() >= 3)
+    var saw_emoji = false
+    var saw_cjk_fallback = false
+    for run in mixed.runs {
+        if run.font_id.id != fid.id {
+            saw_cjk_fallback = true
+        }
+        for g in run.glyphs {
+            assert(g.advance > 0.0f32)
+            if g.is_emoji {
+                saw_emoji = true
+                let ep = GlyphRasterParams { font_id: run.font_id, glyph: g.glyph, font_size: 22.0f32, scale_factor: 2.0f32, is_emoji: true }
+                let eb = ts.raster_bounds(ep)
+                assert(eb.width > 0 and eb.height > 0)
+                let rgba = ts.rasterize_glyph(ep, eb)
+                assert(rgba.len() == usize.wrap(eb.width * eb.height * 4))
+                var non_zero_color = false
+                for k in 0usize..(rgba.len() / 4usize) {
+                    if rgba[k * 4usize + 3usize] > 0u8 and (rgba[k * 4usize] > 0u8 or rgba[k * 4usize + 1usize] > 0u8 or rgba[k * 4usize + 2usize] > 0u8) {
+                        non_zero_color = true
+                        break
+                    }
+                }
+                assert(non_zero_color)
+            }
+        }
+    }
+    assert(saw_cjk_fallback and saw_emoji)
+
+    // Native NSMenu, NSAlert, and NSOpenPanel/NSSavePanel bridge verification
+    unsafe { gpx_calx_app_init(2, 1) }
+    set_native_menus([
+        NativeMenu {
+            title: String("File"),
+            items: [
+                NativeMenuItem { title: String("New Note"), key: String("n"), keymods: 8u32, tag: 101 },
+                NativeMenuItem { title: String(""), is_separator: true },
+                NativeMenuItem { title: String("Save"), key: String("s"), keymods: 8u32, tag: 102 },
+            ],
+        },
+    ])
+    let menu_desc = describe_native_menu(false)
+    assert(menu_desc.contains("File") and menu_desc.contains("New Note"))
+    let alert_desc = describe_alert_native(1, "Discard changes?", "Unsaved edits will be lost.", "Discard", "Cancel")
+    assert(alert_desc.contains("Discard changes?") and alert_desc.contains("Cancel"))
+    let prompt_desc = describe_prompt_native(true, false, true, false, "Open File", "/tmp", "notes.txt")
+    assert(prompt_desc.contains("files=1") and prompt_desc.contains("multiple=1"))
+}

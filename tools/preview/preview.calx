@@ -1,0 +1,30 @@
+/// Preview renderer tool (ports tools/Gpx.Preview): renders a preview card and writes a PNG artifact.
+import std.env.{args}
+import std.fs
+import gpx.ui.{heading, vstack}
+import gpx_kit.{Kit}
+import gpx_testing.{UiSession}
+
+fn main() ! String {
+    let argv = args()
+    let out_path = if argv.len() > 0 { argv[0].copy() } else { String("artifacts/preview.png") }
+    let k = Kit.dark()
+    let card = k.root(
+        vstack([
+            heading("GPUI.Calx Preview"),
+            k.button("Launch").id("cta").primary().lg().el(),
+        ]).id("preview-card").size_full().center().gap_3().p_4()
+    )
+    var ui = UiSession.open(400.0, 240.0, "Preview")
+    ui.render(card)
+    let png_bytes = ui.cx.capture_png()
+    match fs.make_dir_all("artifacts") {
+        ok => {},
+        err(_) => fail "failed creating artifacts directory",
+    }
+    match fs.write(out_path, png_bytes) {
+        ok => {},
+        err(_) => fail "failed writing {out_path}",
+    }
+    println("Wrote preview PNG ({png_bytes.len()} bytes) to {out_path}")
+}

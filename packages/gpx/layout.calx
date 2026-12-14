@@ -1,0 +1,1261 @@
+/// Flexbox, Block, and CSS Grid layout engine with intrinsic measurement and layout reuse.
+import geometry.{Bounds, Point, Size, max_f32, max_i32, min_f32}
+import grid.{GridBreadth, GridTrack, Length}
+import style.{AlignItems, DisplayMode, FlexDirection, FlexWrap, JustifyContent, Position, Style}
+
+pub struct LayoutId {
+    pub id: usize = 0
+}
+
+pub enum AvailableSpace {
+    Definite(f32)
+    MinContent
+    MaxContent
+}
+
+impl AvailableSpace {
+    pub fn definite_or_none(self) -> f32? {
+        return match self {
+            Definite(v) => some(v),
+            _ => none,
+        }
+    }
+}
+
+pub struct LayoutNode {
+    pub style: Style
+    pub first_child: i32 = -1
+    pub last_child: i32 = -1
+    pub next_sibling: i32 = -1
+    pub child_count: usize = 0usize
+    pub measured_size: Size? = none
+    pub computed_bounds: Bounds = Bounds()
+    pub content_size: Size = Size()
+    pub dirty: bool = true
+}
+
+struct GridPlacementPlan {
+    cols_n: usize
+    rows_u: usize
+    placed_cols: List<usize>
+    placed_rows: List<usize>
+    col_sizes: List<f32>
+    row_sizes: List<f32>
+}
+
+pub struct LayoutEngine {
+    pub nodes: List<LayoutNode>
+    pub rem_size: f32 = 16.0f32
+    pub reused_subtrees: usize = 0
+    pub computed_subtrees: usize = 0
+    measure_cache: Map<u64, Size>
+    pub measure_cache_hits: usize = 0
+}
+
+impl LayoutEngine {
+    pub fn new(rem_size: f32 = 16.0f32) -> LayoutEngine {
+        return LayoutEngine {
+            nodes: List<LayoutNode>(),
+            rem_size,
+            reused_subtrees: 0,
+            computed_subtrees: 0,
+            measure_cache: Map<u64, Size>(),
+            measure_cache_hits: 0,
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.nodes.clear()
+        self.measure_cache.clear()
+        self.reused_subtrees = 0
+        self.computed_subtrees = 0
+        self.measure_cache_hits = 0
+    }
+
+    pub fn record_reused_subtree(mut self) {
+        self.reused_subtrees += 1
+    }
+
+    pub fn append_child(mut self, parent: LayoutId, child: LayoutId) {
+        let p = parent.id
+        let c = child.id
+        if p >= self.nodes.len() or c >= self.nodes.len() {
+            return
+        }
+        let ci = i32.wrap(c)
+        self.nodes[c].next_sibling = -1
+        let last = self.nodes[p].last_child
+        if last < 0 {
+            self.nodes[p].first_child = ci
+        } else {
+            self.nodes[usize.wrap(last)].next_sibling = ci
+        }
+        self.nodes[p].last_child = ci
+        self.nodes[p].child_count += 1usize
+    }
+
+    pub fn new_node(mut self, style: own Style, children: own List<LayoutId>) -> LayoutId {
+        let id = self.nodes.len()
+        self.nodes.push(LayoutNode {
+            style,
+            measured_size: none,
+            computed_bounds: Bounds.zero(),
+            content_size: Size.zero(),
+            dirty: true,
+        })
+        let lid = LayoutId { id }
+        for c in children {
+            self.append_child(lid, c)
+        }
+        return lid
+    }
+
+    pub fn new_empty_node(mut self, style: own Style) -> LayoutId {
+        let id = self.nodes.len()
+        self.nodes.push(LayoutNode {
+            style,
+            measured_size: none,
+            computed_bounds: Bounds.zero(),
+            content_size: Size.zero(),
+            dirty: true,
+        })
+        return LayoutId { id }
+    }
+
+    pub fn set_children(mut self, parent: LayoutId, children: own List<LayoutId>) {
+        if parent.id < self.nodes.len() {
+            self.nodes[parent.id].first_child = -1
+            self.nodes[parent.id].last_child = -1
+            self.nodes[parent.id].child_count = 0usize
+            for c in children {
+                self.append_child(parent, c)
+            }
+        }
+    }
+
+    pub fn new_leaf(mut self, style: own Style, measured: Size) -> LayoutId {
+        let id = self.nodes.len()
+        self.nodes.push(LayoutNode {
+            style,
+            measured_size: some(measured),
+            computed_bounds: Bounds.zero(),
+            content_size: measured,
+            dirty: true,
+        })
+        return LayoutId { id }
+    }
+
+    pub fn layout_bounds(self, id: LayoutId) -> Bounds {
+        if id.id >= self.nodes.len() {
+            return Bounds.zero()
+        }
+        return self.nodes[id.id].computed_bounds
+    }
+
+    pub fn content_size(self, id: LayoutId) -> Size {
+        if id.id >= self.nodes.len() {
+            return Size.zero()
+        }
+        return self.nodes[id.id].content_size
+    }
+
+    pub fn compute_layout(mut self, root: LayoutId, available_w: AvailableSpace, available_h: AvailableSpace) {
+        self.measure_cache.clear()
+        let sz = self.measure_node(root, available_w, available_h)
+        self.place_node(root, Point.zero(), sz)
+    }
+
+    fn clamp_dim(self, v: f32, min_l: Length, max_l: Length, pct_base: f32?) -> f32 {
+        var out = v
+        if let max_v = max_l.resolve(self.rem_size, pct_base) {
+            out = min_f32(out, max_v)
+        }
+        if let min_v = min_l.resolve(self.rem_size, pct_base) {
+            out = max_f32(out, min_v)
+        }
+        return max_f32(0.0f32, out)
+    }
+
+    fn space_bits(sp: AvailableSpace) -> u64 {
+        return match sp {
+            AvailableSpace.Definite(v) => u64(u32.wrap(i32.round(v * 16.0f32)) & 0x3fffffu32),
+            AvailableSpace.MinContent => 0x400000u64,
+            AvailableSpace.MaxContent => 0x400001u64,
+        }
+    }
+
+    fn measure_node(mut self, id: LayoutId, avail_w: AvailableSpace, avail_h: AvailableSpace) -> Size {
+        let cache_key = (u64(id.id) << 46u64) | (LayoutEngine.space_bits(avail_w) << 23u64) | LayoutEngine.space_bits(avail_h)
+        if let cached = self.measure_cache.get(cache_key) {
+            self.measure_cache_hits += 1
+            return cached
+        }
+        let result = self.measure_node_uncached(id, avail_w, avail_h)
+        self.measure_cache.insert(cache_key, result)
+        return result
+    }
+
+    fn measure_node_uncached(mut self, id: LayoutId, avail_w: AvailableSpace, avail_h: AvailableSpace) -> Size {
+        self.computed_subtrees += 1
+        let idx = id.id
+        let display = self.nodes[idx].style.display
+        if display == DisplayMode.None {
+            self.nodes[idx].content_size = Size.zero()
+            return Size.zero()
+        }
+        let parent_w = avail_w.definite_or_none()
+        let parent_h = avail_h.definite_or_none()
+        let pad = self.nodes[idx].style.resolved_padding(self.rem_size, parent_w ?? 0.0f32)
+        let border = self.nodes[idx].style.resolved_border_widths(self.rem_size)
+        let inset_x = pad.horizontal() + border.horizontal()
+        let inset_y = pad.vertical() + border.vertical()
+
+        var resolved_w = self.nodes[idx].style.width.resolve(self.rem_size, parent_w)
+        var resolved_h = self.nodes[idx].style.height.resolve(self.rem_size, parent_h)
+        let min_w = self.nodes[idx].style.min_width
+        let max_w = self.nodes[idx].style.max_width
+        let min_h = self.nodes[idx].style.min_height
+        let max_h = self.nodes[idx].style.max_height
+
+        if let ar = self.nodes[idx].style.aspect_ratio {
+            if ar > 0.0f32 {
+                if resolved_w != none and resolved_h == none {
+                    resolved_h = some((resolved_w!) / ar)
+                } else if resolved_h != none and resolved_w == none {
+                    resolved_w = some((resolved_h!) * ar)
+                }
+            }
+        }
+
+        if let leaf = self.nodes[idx].measured_size {
+            let w = self.clamp_dim(resolved_w ?? (leaf.width + inset_x), min_w, max_w, parent_w)
+            let h = self.clamp_dim(resolved_h ?? (leaf.height + inset_y), min_h, max_h, parent_h)
+            self.nodes[idx].content_size = leaf
+            return Size.new(w, h)
+        }
+
+        let n_children = self.nodes[idx].child_count
+        if n_children == 0usize {
+            self.nodes[idx].content_size = Size.zero()
+            let w = self.clamp_dim(resolved_w ?? inset_x, min_w, max_w, parent_w)
+            let h = self.clamp_dim(resolved_h ?? inset_y, min_h, max_h, parent_h)
+            return Size.new(w, h)
+        }
+
+        let inner_avail_w = if let rw = resolved_w {
+            AvailableSpace.Definite(max_f32(0.0f32, rw - inset_x))
+        } else if let pw = parent_w {
+            AvailableSpace.Definite(max_f32(0.0f32, pw - inset_x))
+        } else {
+            avail_w
+        }
+        let inner_avail_h = if let rh = resolved_h {
+            AvailableSpace.Definite(max_f32(0.0f32, rh - inset_y))
+        } else if let ph = parent_h {
+            AvailableSpace.Definite(max_f32(0.0f32, ph - inset_y))
+        } else {
+            avail_h
+        }
+
+        let gap_x = self.nodes[idx].style.gap_x.resolve_absolute(self.rem_size, inner_avail_w.definite_or_none() ?? 0.0f32)
+        let gap_y = self.nodes[idx].style.gap_y.resolve_absolute(self.rem_size, inner_avail_h.definite_or_none() ?? 0.0f32)
+        let flex_dir = self.nodes[idx].style.flex_direction
+        let flex_wrap = self.nodes[idx].style.flex_wrap
+        let inner_w_or0 = inner_avail_w.definite_or_none() ?? 0.0f32
+
+        var content_w = 0.0f32
+        var content_h = 0.0f32
+
+        if display == DisplayMode.Grid {
+            let (gw, gh) = self.measure_grid(id, inner_avail_w, inner_avail_h, gap_x, gap_y)
+            content_w = gw
+            content_h = gh
+        } else if display == DisplayMode.Flex {
+            let is_row = flex_dir == FlexDirection.Row or flex_dir == FlexDirection.RowReverse
+            let main_avail_opt = if is_row { inner_avail_w.definite_or_none() } else { inner_avail_h.definite_or_none() }
+            let main_gap = if is_row { gap_x } else { gap_y }
+            let cross_gap = if is_row { gap_y } else { gap_x }
+
+            if flex_wrap != FlexWrap.NoWrap and main_avail_opt != none {
+                let main_limit = main_avail_opt!
+                var line_count: usize = 0usize
+                var cur_main = 0.0f32
+                var cur_cross = 0.0f32
+                var cur_items: usize = 0usize
+                var max_line_main = 0.0f32
+                var total_cross = 0.0f32
+                var cur_c = self.nodes[idx].first_child
+                while cur_c >= 0 {
+                    let cid = LayoutId { id: usize.wrap(cur_c) }
+                    cur_c = self.nodes[cid.id].next_sibling
+                    let cd = self.nodes[cid.id].style.display
+                    let cp = self.nodes[cid.id].style.position
+                    if cd == DisplayMode.None or cp == Position.Absolute {
+                        continue
+                    }
+                    let cm = self.nodes[cid.id].style.resolved_margin(self.rem_size, inner_w_or0)
+                    let csz = self.measure_node(cid, inner_avail_w, inner_avail_h)
+                    let ow = csz.width + cm.horizontal()
+                    let oh = csz.height + cm.vertical()
+                    let item_m = if is_row { ow } else { oh }
+                    let item_c = if is_row { oh } else { ow }
+                    let needed = if cur_items == 0usize { item_m } else { main_gap + item_m }
+                    if cur_items > 0usize and cur_main + needed > main_limit + 0.01f32 {
+                        max_line_main = max_f32(max_line_main, cur_main)
+                        if line_count > 0usize { total_cross += cross_gap }
+                        total_cross += cur_cross
+                        line_count += 1usize
+                        cur_main = item_m
+                        cur_cross = item_c
+                        cur_items = 1usize
+                    } else {
+                        cur_main += needed
+                        cur_cross = max_f32(cur_cross, item_c)
+                        cur_items += 1usize
+                    }
+                }
+                if cur_items > 0usize {
+                    max_line_main = max_f32(max_line_main, cur_main)
+                    if line_count > 0usize { total_cross += cross_gap }
+                    total_cross += cur_cross
+                }
+                if is_row {
+                    content_w = max_line_main
+                    content_h = total_cross
+                } else {
+                    content_w = total_cross
+                    content_h = max_line_main
+                }
+            } else {
+                var flow_count: usize = 0
+                var cur_c = self.nodes[idx].first_child
+                while cur_c >= 0 {
+                    let cid = LayoutId { id: usize.wrap(cur_c) }
+                    cur_c = self.nodes[cid.id].next_sibling
+                    let cd = self.nodes[cid.id].style.display
+                    let cp = self.nodes[cid.id].style.position
+                    if cd == DisplayMode.None or cp == Position.Absolute {
+                        continue
+                    }
+                    let cm = self.nodes[cid.id].style.resolved_margin(self.rem_size, inner_w_or0)
+                    let csz = self.measure_node(cid, inner_avail_w, inner_avail_h)
+                    let ow = csz.width + cm.horizontal()
+                    let oh = csz.height + cm.vertical()
+                    if is_row {
+                        content_w += ow
+                        content_h = max_f32(content_h, oh)
+                    } else {
+                        content_w = max_f32(content_w, ow)
+                        content_h += oh
+                    }
+                    flow_count += 1
+                }
+                if flow_count > 1 {
+                    let gaps = f32.nearest(flow_count - 1)
+                    if is_row {
+                        content_w += gaps * gap_x
+                    } else {
+                        content_h += gaps * gap_y
+                    }
+                }
+            }
+        } else {
+            // Block layout: stack children vertically.
+            var flow_count: usize = 0
+            var cur_c = self.nodes[idx].first_child
+            while cur_c >= 0 {
+                let cid = LayoutId { id: usize.wrap(cur_c) }
+                cur_c = self.nodes[cid.id].next_sibling
+                let cd = self.nodes[cid.id].style.display
+                let cp = self.nodes[cid.id].style.position
+                if cd == DisplayMode.None or cp == Position.Absolute {
+                    continue
+                }
+                let cm = self.nodes[cid.id].style.resolved_margin(self.rem_size, inner_w_or0)
+                let csz = self.measure_node(cid, inner_avail_w, inner_avail_h)
+                content_w = max_f32(content_w, csz.width + cm.horizontal())
+                content_h += csz.height + cm.vertical()
+                flow_count += 1
+            }
+            if flow_count > 1 {
+                content_h += f32.nearest(flow_count - 1) * gap_y
+            }
+        }
+
+        self.nodes[idx].content_size = Size.new(content_w, content_h)
+        let final_w = self.clamp_dim(resolved_w ?? (content_w + inset_x), min_w, max_w, parent_w)
+        let final_h = self.clamp_dim(resolved_h ?? (content_h + inset_y), min_h, max_h, parent_h)
+        return Size.new(final_w, final_h)
+    }
+
+    fn track_needs_content(tr: GridTrack) -> bool {
+        let min_needs = match tr.min {
+            GridBreadth.Fixed(_) => false,
+            GridBreadth.Fr(_) => false,
+            _ => true,
+        }
+        if min_needs { return true }
+        return match tr.max {
+            GridBreadth.Fixed(_) => false,
+            GridBreadth.Fr(_) => false,
+            _ => true,
+        }
+    }
+
+    fn resolve_tracks_for(
+        self,
+        id: LayoutId,
+        is_cols: bool,
+        count: usize,
+        avail: f32?,
+        gap: f32,
+        item_sizes: List<f32>,
+    ) -> List<f32> {
+        var sizes = List<f32>()
+        sizes.reserve(count)
+        var fr_weights = List<f32>()
+        fr_weights.reserve(count)
+        var total_fixed = 0.0f32
+        var total_fr = 0.0f32
+        let t_len = if is_cols { self.nodes[id.id].style.grid_cols.len() } else { self.nodes[id.id].style.grid_rows.len() }
+        for i in 0usize..count {
+            let tr = if i < t_len {
+                if is_cols { self.nodes[id.id].style.grid_cols[i] } else { self.nodes[id.id].style.grid_rows[i] }
+            } else {
+                GridTrack.auto()
+            }
+            let content = if i < item_sizes.len() { item_sizes[i] } else { 0.0f32 }
+            let base = match tr.min {
+                GridBreadth.Fixed(l) => l.resolve_absolute(self.rem_size, avail ?? 0.0f32),
+                GridBreadth.Auto => content,
+                GridBreadth.MinContent => content,
+                GridBreadth.MaxContent => content,
+                GridBreadth.Fr(_) => 0.0f32,
+            }
+            match tr.max {
+                GridBreadth.Fr(f) => {
+                    sizes.push(base)
+                    fr_weights.push(f)
+                    total_fr += f
+                    total_fixed += base
+                },
+                GridBreadth.Fixed(l) => {
+                    let mx = l.resolve_absolute(self.rem_size, avail ?? 0.0f32)
+                    let s = max_f32(base, mx)
+                    sizes.push(s)
+                    fr_weights.push(0.0f32)
+                    total_fixed += s
+                },
+                _ => {
+                    let s = max_f32(base, content)
+                    sizes.push(s)
+                    fr_weights.push(0.0f32)
+                    total_fixed += s
+                },
+            }
+        }
+        let total_gaps = if count > 1 { f32.nearest(count - 1) * gap } else { 0.0f32 }
+        if total_fr > 0.0f32 {
+            if let av = avail {
+                let free = max_f32(0.0f32, av - total_fixed - total_gaps)
+                for i in 0usize..count {
+                    if fr_weights[i] > 0.0f32 {
+                        sizes[i] += free * (fr_weights[i] / total_fr)
+                    }
+                }
+            }
+        }
+        return sizes
+    }
+
+    fn grid_ensure_rows(occupied: mut List<bool>, rows_u: mut usize, cols_n: usize, need: usize) {
+        while need > rows_u {
+            rows_u += 1usize
+            for _c in 0usize..cols_n { occupied.push(false) }
+        }
+    }
+
+    fn grid_fits(occupied: List<bool>, cols_n: usize, r: usize, c: usize, row_span: usize, col_span: usize) -> bool {
+        for dr in 0usize..row_span {
+            for dc in 0usize..col_span {
+                let cc = if c + dc < cols_n { c + dc } else { cols_n - 1usize }
+                if occupied[(r + dr) * cols_n + cc] {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    fn grid_mark(occupied: mut List<bool>, rows_u: usize, cols_n: usize, r: usize, c: usize, row_span: usize, col_span: usize) {
+        for dr in 0usize..row_span {
+            for dc in 0usize..col_span {
+                let rr = r + dr
+                let cc = if c + dc < cols_n { c + dc } else { cols_n - 1usize }
+                if rr < rows_u and cc < cols_n {
+                    occupied[rr * cols_n + cc] = true
+                }
+            }
+        }
+    }
+
+    fn grid_find_slot(occupied: mut List<bool>, rows_u: mut usize, cols_n: usize, start_r: usize, row_span: usize, col_span: usize) -> (usize, usize) {
+        var r = start_r
+        loop {
+            LayoutEngine.grid_ensure_rows(mut occupied, mut rows_u, cols_n, r + row_span)
+            for c in 0usize..cols_n {
+                if c + col_span > cols_n and c > 0usize { continue }
+                if LayoutEngine.grid_fits(occupied, cols_n, r, c, row_span, col_span) {
+                    return (r, c)
+                }
+            }
+            r += 1usize
+        }
+    }
+
+    fn compute_grid_placements(
+        mut self,
+        id: LayoutId,
+        flow: List<LayoutId>,
+        avail_w: AvailableSpace,
+        avail_h: AvailableSpace,
+        gap_x: f32,
+        gap_y: f32,
+    ) -> GridPlacementPlan {
+        let gcols_len = self.nodes[id.id].style.grid_cols.len()
+        let grows_len = self.nodes[id.id].style.grid_rows.len()
+        var cols_n = if gcols_len > 0 { gcols_len } else { 1usize }
+        var total_cells: usize = 0usize
+        var any_explicit = false
+        for cid in flow {
+            let gc = self.nodes[cid.id].style.grid_col
+            let gr = self.nodes[cid.id].style.grid_row
+            let cs = usize.wrap(max_i32(1, gc.span))
+            let rs = usize.wrap(max_i32(1, gr.span))
+            total_cells += cs * rs
+            if let cs_start = gc.start {
+                any_explicit = true
+                let needed_c = usize.wrap(max_i32(0, cs_start - 1)) + cs
+                if needed_c > cols_n { cols_n = needed_c }
+            }
+            if gr.start != none { any_explicit = true }
+        }
+        var rows_u = usize.wrap(max_i32(i32.wrap(grows_len), i32.wrap((total_cells + cols_n - 1usize) / cols_n)))
+        if rows_u < 1usize { rows_u = 1usize }
+        if any_explicit {
+            for cid in flow {
+                let gr = self.nodes[cid.id].style.grid_row
+                if let rs = gr.start {
+                    let needed = usize.wrap(max_i32(0, rs - 1)) + usize.wrap(max_i32(1, gr.span))
+                    if needed > rows_u { rows_u = needed }
+                }
+            }
+        }
+
+        let n_flow = flow.len()
+        var placed_cols = List<usize>()
+        var placed_rows = List<usize>()
+        placed_cols.reserve(n_flow)
+        placed_rows.reserve(n_flow)
+
+        // O(N) fast path: all items are auto-placed 1x1 cells (the 99% common case like data grids & dashboards)
+        var all_simple_1x1 = not any_explicit
+        if all_simple_1x1 {
+            for cid in flow {
+                if self.nodes[cid.id].style.grid_col.span > 1 or self.nodes[cid.id].style.grid_row.span > 1 {
+                    all_simple_1x1 = false
+                    break
+                }
+            }
+        }
+
+        if all_simple_1x1 {
+            for idx in 0usize..n_flow {
+                placed_cols.push(idx % cols_n)
+                placed_rows.push(idx / cols_n)
+            }
+        } else {
+            var occupied = List<bool>()
+            occupied.reserve(rows_u * cols_n)
+            for _k in 0usize..(rows_u * cols_n) { occupied.push(false) }
+            for _i in 0usize..n_flow {
+                placed_cols.push(0usize)
+                placed_rows.push(0usize)
+            }
+            if any_explicit {
+                // Pass 1a: items with BOTH explicit column and explicit row
+                for idx in 0usize..n_flow {
+                    let gc = self.nodes[flow[idx].id].style.grid_col
+                    let gr = self.nodes[flow[idx].id].style.grid_row
+                    if gc.start != none and gr.start != none {
+                        let col = usize.wrap(max_i32(0, (gc.start ?? 1) - 1))
+                        let row = usize.wrap(max_i32(0, (gr.start ?? 1) - 1))
+                        let cs = usize.wrap(max_i32(1, gc.span))
+                        let rs = usize.wrap(max_i32(1, gr.span))
+                        LayoutEngine.grid_ensure_rows(mut occupied, mut rows_u, cols_n, row + rs)
+                        placed_cols[idx] = col
+                        placed_rows[idx] = row
+                        LayoutEngine.grid_mark(mut occupied, rows_u, cols_n, row, col, rs, cs)
+                    }
+                }
+                // Pass 1b: items with ONLY explicit column or ONLY explicit row
+                for idx in 0usize..n_flow {
+                    let gc = self.nodes[flow[idx].id].style.grid_col
+                    let gr = self.nodes[flow[idx].id].style.grid_row
+                    if (gc.start != none) == (gr.start != none) { continue }
+                    let cs = usize.wrap(max_i32(1, gc.span))
+                    let rs = usize.wrap(max_i32(1, gr.span))
+                    if gc.start != none {
+                        let col = usize.wrap(max_i32(0, (gc.start ?? 1) - 1))
+                        var r: usize = 0usize
+                        loop {
+                            LayoutEngine.grid_ensure_rows(mut occupied, mut rows_u, cols_n, r + rs)
+                            if LayoutEngine.grid_fits(occupied, cols_n, r, col, rs, cs) {
+                                placed_cols[idx] = col
+                                placed_rows[idx] = r
+                                LayoutEngine.grid_mark(mut occupied, rows_u, cols_n, r, col, rs, cs)
+                                break
+                            }
+                            r += 1usize
+                        }
+                    } else {
+                        let start_r = usize.wrap(max_i32(0, (gr.start ?? 1) - 1))
+                        let (row, col) = LayoutEngine.grid_find_slot(mut occupied, mut rows_u, cols_n, start_r, rs, cs)
+                        placed_cols[idx] = col
+                        placed_rows[idx] = row
+                        LayoutEngine.grid_mark(mut occupied, rows_u, cols_n, row, col, rs, cs)
+                    }
+                }
+            }
+            // Pass 2: collision-free auto-placement
+            for idx in 0usize..n_flow {
+                let gc = self.nodes[flow[idx].id].style.grid_col
+                let gr = self.nodes[flow[idx].id].style.grid_row
+                if gc.start != none or gr.start != none { continue }
+                let cs = usize.wrap(max_i32(1, gc.span))
+                let rs = usize.wrap(max_i32(1, gr.span))
+                let (row, col) = LayoutEngine.grid_find_slot(mut occupied, mut rows_u, cols_n, 0usize, rs, cs)
+                placed_cols[idx] = col
+                placed_rows[idx] = row
+                LayoutEngine.grid_mark(mut occupied, rows_u, cols_n, row, col, rs, cs)
+            }
+        }
+
+        // Only measure cells if at least one column or row track depends on intrinsic content
+        var need_col_content = cols_n > gcols_len
+        if not need_col_content {
+            for i in 0usize..cols_n {
+                if LayoutEngine.track_needs_content(self.nodes[id.id].style.grid_cols[i]) {
+                    need_col_content = true
+                    break
+                }
+            }
+        }
+        var need_row_content = rows_u > grows_len
+        if not need_row_content {
+            for i in 0usize..rows_u {
+                if LayoutEngine.track_needs_content(self.nodes[id.id].style.grid_rows[i]) {
+                    need_row_content = true
+                    break
+                }
+            }
+        }
+
+        var col_content = List<f32>()
+        var row_content = List<f32>()
+        if need_col_content or need_row_content {
+            col_content.reserve(cols_n)
+            row_content.reserve(rows_u)
+            for _c in 0usize..cols_n { col_content.push(0.0f32) }
+            for _r in 0usize..rows_u { row_content.push(0.0f32) }
+
+            for idx in 0usize..n_flow {
+                let cid = flow[idx]
+                let col = placed_cols[idx]
+                let row = placed_rows[idx]
+                let col_span = usize.wrap(max_i32(1, self.nodes[cid.id].style.grid_col.span))
+                let row_span = usize.wrap(max_i32(1, self.nodes[cid.id].style.grid_row.span))
+                let csz = self.measure_node(cid, AvailableSpace.MaxContent, AvailableSpace.MaxContent)
+                if need_col_content {
+                    if col_span == 1usize {
+                        if col < col_content.len() {
+                            col_content[col] = max_f32(col_content[col], csz.width)
+                        }
+                    } else {
+                        let per_col = max_f32(0.0f32, csz.width - gap_x * f32.nearest(col_span - 1usize)) / f32.nearest(col_span)
+                        for dc in 0usize..col_span {
+                            if col + dc < col_content.len() {
+                                col_content[col + dc] = max_f32(col_content[col + dc], per_col)
+                            }
+                        }
+                    }
+                }
+                if need_row_content {
+                    if row_span == 1usize {
+                        if row < row_content.len() {
+                            row_content[row] = max_f32(row_content[row], csz.height)
+                        }
+                    } else {
+                        let per_row = max_f32(0.0f32, csz.height - gap_y * f32.nearest(row_span - 1usize)) / f32.nearest(row_span)
+                        for dr in 0usize..row_span {
+                            if row + dr < row_content.len() {
+                                row_content[row + dr] = max_f32(row_content[row + dr], per_row)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let col_sizes = self.resolve_tracks_for(id, true, cols_n, avail_w.definite_or_none(), gap_x, col_content)
+        let row_sizes = self.resolve_tracks_for(id, false, rows_u, avail_h.definite_or_none(), gap_y, row_content)
+        return GridPlacementPlan {
+            cols_n,
+            rows_u,
+            placed_cols,
+            placed_rows,
+            col_sizes,
+            row_sizes,
+        }
+    }
+
+    fn measure_grid(
+        mut self,
+        id: LayoutId,
+        avail_w: AvailableSpace,
+        avail_h: AvailableSpace,
+        gap_x: f32,
+        gap_y: f32,
+    ) -> (f32, f32) {
+        let n_children = self.nodes[id.id].child_count
+        var flow_children = List<LayoutId>()
+        flow_children.reserve(n_children)
+        var cur_c = self.nodes[id.id].first_child
+        while cur_c >= 0 {
+            let cid = LayoutId { id: usize.wrap(cur_c) }
+            cur_c = self.nodes[cid.id].next_sibling
+            if self.nodes[cid.id].style.display != DisplayMode.None and self.nodes[cid.id].style.position != Position.Absolute {
+                flow_children.push(cid)
+            }
+        }
+        let plan = self.compute_grid_placements(id, flow_children, avail_w, avail_h, gap_x, gap_y)
+        var tw = if plan.cols_n > 1usize { f32.nearest(plan.cols_n - 1usize) * gap_x } else { 0.0f32 }
+        for w in plan.col_sizes { tw += w }
+        var th = if plan.rows_u > 1usize { f32.nearest(plan.rows_u - 1usize) * gap_y } else { 0.0f32 }
+        for h in plan.row_sizes { th += h }
+        return (tw, th)
+    }
+
+    fn place_node(mut self, id: LayoutId, origin: Point, size: Size) {
+        let idx = id.id
+        self.nodes[idx].computed_bounds = Bounds.from_origin_size(origin, size)
+        self.nodes[idx].dirty = false
+        let display = self.nodes[idx].style.display
+        let n_children = self.nodes[idx].child_count
+        if display == DisplayMode.None or n_children == 0usize {
+            return
+        }
+        let pad = self.nodes[idx].style.resolved_padding(self.rem_size, size.width)
+        let border = self.nodes[idx].style.resolved_border_widths(self.rem_size)
+        let inner_x = origin.x + pad.left + border.left
+        let inner_y = origin.y + pad.top + border.top
+        let inner_w = max_f32(0.0f32, size.width - pad.horizontal() - border.horizontal())
+        let inner_h = max_f32(0.0f32, size.height - pad.vertical() - border.vertical())
+        let gap_x = self.nodes[idx].style.gap_x.resolve_absolute(self.rem_size, inner_w)
+        let gap_y = self.nodes[idx].style.gap_y.resolve_absolute(self.rem_size, inner_h)
+
+        var flow = List<LayoutId>()
+        flow.reserve(n_children)
+        var abs_children = List<LayoutId>()
+        var cur_c = self.nodes[idx].first_child
+        while cur_c >= 0 {
+            let cid = LayoutId { id: usize.wrap(cur_c) }
+            cur_c = self.nodes[cid.id].next_sibling
+            let cd = self.nodes[cid.id].style.display
+            if cd == DisplayMode.None {
+                self.nodes[cid.id].computed_bounds = Bounds.zero()
+                continue
+            }
+            if self.nodes[cid.id].style.position == Position.Absolute {
+                abs_children.push(cid)
+            } else {
+                flow.push(cid)
+            }
+        }
+
+        if display == DisplayMode.Grid {
+            self.place_grid(id, flow, inner_x, inner_y, inner_w, inner_h, gap_x, gap_y)
+        } else if display == DisplayMode.Flex {
+            self.place_flex(id, flow, inner_x, inner_y, inner_w, inner_h, gap_x, gap_y, true)
+        } else {
+            // Block placement
+            var cursor_y = inner_y
+            for ci in 0usize..flow.len() {
+                let cid = flow[ci]
+                let cm = self.nodes[cid.id].style.resolved_margin(self.rem_size, inner_w)
+                let csz = self.measure_node(cid, AvailableSpace.Definite(max_f32(0.0f32, inner_w - cm.horizontal())), AvailableSpace.Definite(inner_h))
+                let cw = if self.nodes[cid.id].style.width.is_auto() {
+                    let mw = self.nodes[cid.id].style.min_width
+                    let xw = self.nodes[cid.id].style.max_width
+                    self.clamp_dim(max_f32(csz.width, inner_w - cm.horizontal()), mw, xw, some(inner_w))
+                } else {
+                    csz.width
+                }
+                self.place_node(cid, Point.new(inner_x + cm.left, cursor_y + cm.top), Size.new(cw, csz.height))
+                cursor_y += cm.top + csz.height + cm.bottom + gap_y
+            }
+        }
+
+        // Place absolutely positioned children relative to this box's padding box.
+        for cid in abs_children {
+            let left = self.nodes[cid.id].style.inset_left.resolve(self.rem_size, some(inner_w))
+            let right = self.nodes[cid.id].style.inset_right.resolve(self.rem_size, some(inner_w))
+            let top = self.nodes[cid.id].style.inset_top.resolve(self.rem_size, some(inner_h))
+            let bottom = self.nodes[cid.id].style.inset_bottom.resolve(self.rem_size, some(inner_h))
+            let w_auto = self.nodes[cid.id].style.width.is_auto()
+            let h_auto = self.nodes[cid.id].style.height.is_auto()
+            let measured = self.measure_node(cid, AvailableSpace.Definite(inner_w), AvailableSpace.Definite(inner_h))
+            var cw = measured.width
+            var ch = measured.height
+            if w_auto and left != none and right != none {
+                cw = max_f32(0.0f32, inner_w - (left!) - (right!))
+            }
+            if h_auto and top != none and bottom != none {
+                ch = max_f32(0.0f32, inner_h - (top!) - (bottom!))
+            }
+            let cx = if let l = left {
+                inner_x + l
+            } else if let r = right {
+                inner_x + inner_w - r - cw
+            } else {
+                inner_x
+            }
+            let cy = if let t = top {
+                inner_y + t
+            } else if let b = bottom {
+                inner_y + inner_h - b - ch
+            } else {
+                inner_y
+            }
+            self.place_node(cid, Point.new(cx, cy), Size.new(cw, ch))
+        }
+    }
+
+    fn place_flex(
+        mut self,
+        id: LayoutId,
+        flow: List<LayoutId>,
+        inner_x: f32,
+        inner_y: f32,
+        inner_w: f32,
+        inner_h: f32,
+        gap_x: f32,
+        gap_y: f32,
+        allow_wrap: bool,
+    ) {
+        let n = flow.len()
+        if n == 0 {
+            return
+        }
+        let flex_dir = self.nodes[id.id].style.flex_direction
+        let flex_wrap = self.nodes[id.id].style.flex_wrap
+        let justify = self.nodes[id.id].style.justify_content
+        let align_items = self.nodes[id.id].style.align_items
+        let is_row = flex_dir == FlexDirection.Row or flex_dir == FlexDirection.RowReverse
+        let is_rev = flex_dir == FlexDirection.RowReverse or flex_dir == FlexDirection.ColumnReverse
+        let main_avail = if is_row { inner_w } else { inner_h }
+        let cross_avail = if is_row { inner_h } else { inner_w }
+        let main_gap = if is_row { gap_x } else { gap_y }
+        let cross_gap = if is_row { gap_y } else { gap_x }
+
+        // Multi-line wrapping when FlexWrap.Wrap / WrapReverse is enabled
+        if allow_wrap and flex_wrap != FlexWrap.NoWrap and n > 1 {
+            var lines = List<List<LayoutId>>()
+            var line_crosses = List<f32>()
+            var cur_line = List<LayoutId>()
+            var cur_main = 0.0f32
+            var cur_cross = 0.0f32
+            for cid in flow {
+                let cm = self.nodes[cid.id].style.resolved_margin(self.rem_size, inner_w)
+                let m_sz = self.measure_node(cid, AvailableSpace.Definite(inner_w), AvailableSpace.Definite(inner_h))
+                let ow = m_sz.width + cm.horizontal()
+                let oh = m_sz.height + cm.vertical()
+                let item_m = if is_row { ow } else { oh }
+                let item_c = if is_row { oh } else { ow }
+                let needed = if cur_line.len() == 0 { item_m } else { main_gap + item_m }
+                if cur_line.len() > 0 and cur_main + needed > main_avail + 0.01f32 {
+                    lines.push(cur_line)
+                    line_crosses.push(cur_cross)
+                    cur_line = List<LayoutId>()
+                    cur_main = 0.0f32
+                    cur_cross = 0.0f32
+                }
+                cur_line.push(cid)
+                cur_main += if cur_line.len() == 1 { item_m } else { main_gap + item_m }
+                cur_cross = max_f32(cur_cross, item_c)
+            }
+            if cur_line.len() > 0 {
+                lines.push(cur_line)
+                line_crosses.push(cur_cross)
+            }
+            var cross_cursor = 0.0f32
+            let lc = lines.len()
+            for step in 0usize..lc {
+                let li = if flex_wrap == FlexWrap.WrapReverse { lc - 1 - step } else { step }
+                let l_cross = line_crosses[li]
+                if is_row {
+                    self.place_flex(id, lines[li], inner_x, inner_y + cross_cursor, inner_w, l_cross, gap_x, gap_y, false)
+                } else {
+                    self.place_flex(id, lines[li], inner_x + cross_cursor, inner_y, l_cross, inner_h, gap_x, gap_y, false)
+                }
+                cross_cursor += l_cross + cross_gap
+            }
+            return
+        }
+
+        var base_main = List<f32>()
+        var base_cross = List<f32>()
+        var grows = List<f32>()
+        var shrinks = List<f32>()
+        var margin_main_start = List<f32>()
+        var margin_main_end = List<f32>()
+        var margin_cross_start = List<f32>()
+        var margin_cross_end = List<f32>()
+        base_main.reserve(n)
+        base_cross.reserve(n)
+        grows.reserve(n)
+        shrinks.reserve(n)
+        margin_main_start.reserve(n)
+        margin_main_end.reserve(n)
+        margin_cross_start.reserve(n)
+        margin_cross_end.reserve(n)
+
+        var total_margins = 0.0f32
+        for cid in flow {
+            let cm = self.nodes[cid.id].style.resolved_margin(self.rem_size, inner_w)
+            let basis = self.nodes[cid.id].style.flex_basis.resolve(self.rem_size, some(main_avail))
+            let fg = max_f32(0.0f32, self.nodes[cid.id].style.flex_grow)
+            let fs = max_f32(0.0f32, self.nodes[cid.id].style.flex_shrink)
+            let m_sz = self.measure_node(cid, AvailableSpace.Definite(inner_w), AvailableSpace.Definite(inner_h))
+            let item_main = basis ?? (if is_row { m_sz.width } else { m_sz.height })
+            let item_cross = if is_row { m_sz.height } else { m_sz.width }
+            let ms = if is_row { cm.left } else { cm.top }
+            let me = if is_row { cm.right } else { cm.bottom }
+            let cs = if is_row { cm.top } else { cm.left }
+            let ce = if is_row { cm.bottom } else { cm.right }
+            base_main.push(item_main)
+            base_cross.push(item_cross)
+            grows.push(fg)
+            shrinks.push(fs)
+            margin_main_start.push(ms)
+            margin_main_end.push(me)
+            margin_cross_start.push(cs)
+            margin_cross_end.push(ce)
+            total_margins += ms + me
+        }
+
+        let gaps_total = if n > 1 { f32.nearest(n - 1) * main_gap } else { 0.0f32 }
+
+        // Iterative CSS Flexbox min/max freeze and leftover space redistribution
+        var frozen = List<bool>()
+        var final_main = List<f32>()
+        frozen.reserve(n)
+        final_main.reserve(n)
+        for i in 0usize..n {
+            frozen.push(false)
+            final_main.push(base_main[i])
+        }
+        for _iter in 0..6 {
+            var rem_free = main_avail - gaps_total - total_margins
+            var rem_grow = 0.0f32
+            var rem_shrink_w = 0.0f32
+            for i in 0usize..n {
+                if frozen[i] {
+                    rem_free -= final_main[i]
+                } else {
+                    rem_free -= base_main[i]
+                    rem_grow += grows[i]
+                    rem_shrink_w += shrinks[i] * max_f32(1.0f32, base_main[i])
+                }
+            }
+            var any_clamped = false
+            for i in 0usize..n {
+                if frozen[i] { continue }
+                let cid_idx = flow[i].id
+                var m = base_main[i]
+                if rem_free > 0.0f32 and rem_grow > 0.0f32 and grows[i] > 0.0f32 {
+                    m += rem_free * (grows[i] / rem_grow)
+                } else if rem_free < 0.0f32 and rem_shrink_w > 0.0f32 and shrinks[i] > 0.0f32 {
+                    let share = (shrinks[i] * max_f32(1.0f32, base_main[i])) / rem_shrink_w
+                    m = max_f32(0.0f32, m + rem_free * share)
+                }
+                let clamped = if is_row {
+                    self.clamp_dim(m, self.nodes[cid_idx].style.min_width, self.nodes[cid_idx].style.max_width, some(inner_w))
+                } else {
+                    self.clamp_dim(m, self.nodes[cid_idx].style.min_height, self.nodes[cid_idx].style.max_height, some(inner_h))
+                }
+                final_main[i] = clamped
+                if (clamped - m).abs() > 0.01f32 {
+                    frozen[i] = true
+                    any_clamped = true
+                }
+            }
+            if not any_clamped {
+                break
+            }
+        }
+
+        var used_main = gaps_total
+        for i in 0usize..n {
+            used_main += final_main[i] + margin_main_start[i] + margin_main_end[i]
+        }
+
+        let leftover = max_f32(0.0f32, main_avail - used_main)
+        var start_offset = 0.0f32
+        var extra_gap = main_gap
+        match justify {
+            JustifyContent.Center => { start_offset = leftover * 0.5f32 },
+            JustifyContent.End => { start_offset = leftover },
+            JustifyContent.FlexEnd => { start_offset = leftover },
+            JustifyContent.SpaceBetween => {
+                if n > 1 {
+                    extra_gap = main_gap + leftover / f32.nearest(n - 1)
+                }
+            },
+            JustifyContent.SpaceAround => {
+                let per = leftover / f32.nearest(n)
+                start_offset = per * 0.5f32
+                extra_gap = main_gap + per
+            },
+            JustifyContent.SpaceEvenly => {
+                let per = leftover / f32.nearest(n + 1)
+                start_offset = per
+                extra_gap = main_gap + per
+            },
+            _ => {},
+        }
+
+        var cursor = start_offset
+        for step in 0usize..n {
+            let i = if is_rev { n - 1 - step } else { step }
+            let cid = flow[i]
+            let cid_idx = cid.id
+            let align = self.nodes[cid_idx].style.align_self ?? align_items
+            let cross_auto = if is_row { self.nodes[cid_idx].style.height.is_auto() } else { self.nodes[cid_idx].style.width.is_auto() }
+            var c_len = base_cross[i]
+            if align == AlignItems.Stretch and cross_auto {
+                c_len = max_f32(0.0f32, cross_avail - margin_cross_start[i] - margin_cross_end[i])
+            }
+            if is_row {
+                c_len = self.clamp_dim(c_len, self.nodes[cid_idx].style.min_height, self.nodes[cid_idx].style.max_height, some(inner_h))
+            } else {
+                c_len = self.clamp_dim(c_len, self.nodes[cid_idx].style.min_width, self.nodes[cid_idx].style.max_width, some(inner_w))
+            }
+            let cross_free = max_f32(0.0f32, cross_avail - c_len - margin_cross_start[i] - margin_cross_end[i])
+            let cross_off = match align {
+                AlignItems.Center => margin_cross_start[i] + cross_free * 0.5f32,
+                AlignItems.End => margin_cross_start[i] + cross_free,
+                AlignItems.FlexEnd => margin_cross_start[i] + cross_free,
+                _ => margin_cross_start[i],
+            }
+            let main_pos = cursor + margin_main_start[i]
+            let child_origin = if is_row {
+                Point.new(inner_x + main_pos, inner_y + cross_off)
+            } else {
+                Point.new(inner_x + cross_off, inner_y + main_pos)
+            }
+            let child_size = if is_row {
+                Size.new(final_main[i], c_len)
+            } else {
+                Size.new(c_len, final_main[i])
+            }
+            self.place_node(cid, child_origin, child_size)
+            cursor += margin_main_start[i] + final_main[i] + margin_main_end[i] + extra_gap
+        }
+    }
+
+    fn place_grid(
+        mut self,
+        id: LayoutId,
+        flow: List<LayoutId>,
+        inner_x: f32,
+        inner_y: f32,
+        inner_w: f32,
+        inner_h: f32,
+        gap_x: f32,
+        gap_y: f32,
+    ) {
+        if flow.len() == 0 {
+            return
+        }
+        let plan = self.compute_grid_placements(
+            id,
+            flow,
+            AvailableSpace.Definite(inner_w),
+            AvailableSpace.Definite(inner_h),
+            gap_x,
+            gap_y,
+        )
+        let col_sizes = plan.col_sizes
+        let row_sizes = plan.row_sizes
+        let placed_cols = plan.placed_cols
+        let placed_rows = plan.placed_rows
+
+        var col_offsets = List<f32>()
+        col_offsets.reserve(col_sizes.len())
+        var cx = inner_x
+        for w in col_sizes {
+            col_offsets.push(cx)
+            cx += w + gap_x
+        }
+        var row_offsets = List<f32>()
+        row_offsets.reserve(row_sizes.len())
+        var cy = inner_y
+        for h in row_sizes {
+            row_offsets.push(cy)
+            cy += h + gap_y
+        }
+
+        for idx in 0usize..flow.len() {
+            let cid = flow[idx]
+            let col = placed_cols[idx]
+            let row = placed_rows[idx]
+            let col_span = usize.wrap(max_i32(1, self.nodes[cid.id].style.grid_col.span))
+            let row_span = usize.wrap(max_i32(1, self.nodes[cid.id].style.grid_row.span))
+            var cell_w = 0.0f32
+            for dc in 0usize..col_span {
+                if col + dc < col_sizes.len() {
+                    cell_w += col_sizes[col + dc]
+                    if dc > 0 { cell_w += gap_x }
+                }
+            }
+            var cell_h = 0.0f32
+            for dr in 0usize..row_span {
+                if row + dr < row_sizes.len() {
+                    cell_h += row_sizes[row + dr]
+                    if dr > 0 { cell_h += gap_y }
+                }
+            }
+            let ox = if col < col_offsets.len() { col_offsets[col] } else { inner_x }
+            let oy = if row < row_offsets.len() { row_offsets[row] } else { inner_y }
+            self.place_node(cid, Point.new(ox, oy), Size.new(cell_w, cell_h))
+        }
+    }
+}
+
+@test
+fn test_flexbox_and_grid_layout() {
+    var engine = LayoutEngine.new(16.0f32)
+    var s_a = Style.default_style()
+    s_a.width = Length.Px(100.0f32)
+    s_a.height = Length.Px(40.0f32)
+    let a = engine.new_node(s_a, List<LayoutId>())
+
+    var s_b = Style.default_style()
+    s_b.flex_grow = 1.0f32
+    s_b.height = Length.Px(40.0f32)
+    let b = engine.new_node(s_b, List<LayoutId>())
+
+    var s_root = Style.default_style()
+    s_root.display = DisplayMode.Flex
+    s_root.flex_direction = FlexDirection.Row
+    s_root.width = Length.Px(400.0f32)
+    s_root.height = Length.Px(100.0f32)
+    s_root.gap_x = Length.Px(20.0f32)
+    s_root.padding_left = Length.Px(10.0f32)
+    s_root.padding_right = Length.Px(10.0f32)
+    let root = engine.new_node(s_root, [a, b])
+
+    engine.compute_layout(root, AvailableSpace.Definite(400.0f32), AvailableSpace.Definite(100.0f32))
+    let ba = engine.layout_bounds(a)
+    let bb = engine.layout_bounds(b)
+    assert(ba.left() == 10.0f32 and ba.width() == 100.0f32)
+    assert(bb.left() == 130.0f32 and bb.width() == 260.0f32)
+    assert(engine.measure_cache_hits > 0)
+
+    // Flex-wrap multi-line test: 3 items of 120px in a 260px container -> 3rd wraps to line 2
+    var wrap_eng = LayoutEngine.new(16.0f32)
+    var w_children = List<LayoutId>()
+    for _i in 0..3 {
+        var cs = Style.default_style()
+        cs.width = Length.Px(120.0f32)
+        cs.height = Length.Px(30.0f32)
+        w_children.push(wrap_eng.new_node(cs, List<LayoutId>()))
+    }
+    var wr = Style.default_style()
+    wr.display = DisplayMode.Flex
+    wr.flex_direction = FlexDirection.Row
+    wr.flex_wrap = FlexWrap.Wrap
+    wr.gap_x = Length.Px(10.0f32)
+    wr.gap_y = Length.Px(8.0f32)
+    wr.width = Length.Px(260.0f32)
+    wr.height = Length.Px(100.0f32)
+    let c0 = w_children[0]
+    let c1 = w_children[1]
+    let c2 = w_children[2]
+    let wroot = wrap_eng.new_node(wr, w_children)
+    wrap_eng.compute_layout(wroot, AvailableSpace.Definite(260.0f32), AvailableSpace.Definite(100.0f32))
+    let b0 = wrap_eng.layout_bounds(c0)
+    let b1 = wrap_eng.layout_bounds(c1)
+    let b2 = wrap_eng.layout_bounds(c2)
+    assert(b0.top() == 0.0f32 and b1.top() == 0.0f32)
+    assert(b2.top() == 38.0f32 and b2.left() == 0.0f32)
+
+    // Auto-height FlexWrap measurement must grow to cover wrapped lines + margins + cross gap
+    var auto_eng = LayoutEngine.new(16.0f32)
+    var aw_children = List<LayoutId>()
+    for _i in 0..3 {
+        var cs = Style.default_style()
+        cs.width = Length.Px(120.0f32)
+        cs.height = Length.Px(30.0f32)
+        cs.margin_top = Length.Px(4.0f32)
+        cs.margin_bottom = Length.Px(4.0f32)
+        aw_children.push(auto_eng.new_node(cs, List<LayoutId>()))
+    }
+    var awr = Style.default_style()
+    awr.display = DisplayMode.Flex
+    awr.flex_direction = FlexDirection.Row
+    awr.flex_wrap = FlexWrap.Wrap
+    awr.gap_x = Length.Px(10.0f32)
+    awr.gap_y = Length.Px(8.0f32)
+    awr.width = Length.Px(260.0f32)
+    let aw_root = auto_eng.new_node(awr, aw_children)
+    auto_eng.compute_layout(aw_root, AvailableSpace.Definite(260.0f32), AvailableSpace.MaxContent)
+    // Two lines of (30 + 8 margin) = 38px each + 8px gap_y = 84px total height
+    assert(auto_eng.layout_bounds(aw_root).height() == 84.0f32)
+
+    // CSS Grid explicit + spanning + collision-free auto-placement test
+    var geng = LayoutEngine.new(16.0f32)
+    var g_explicit = Style.default_style()
+    g_explicit.height = Length.Px(40.0f32)
+    g_explicit.grid_col.start = some(1)
+    g_explicit.grid_col.span = 2
+    g_explicit.grid_row.start = some(1)
+    let ge0 = geng.new_node(g_explicit, List<LayoutId>())
+
+    var g_auto1 = Style.default_style()
+    g_auto1.height = Length.Px(30.0f32)
+    let ga1 = geng.new_node(g_auto1, List<LayoutId>())
+
+    var g_auto2 = Style.default_style()
+    g_auto2.height = Length.Px(30.0f32)
+    let ga2 = geng.new_node(g_auto2, List<LayoutId>())
+
+    var groot_st = Style.default_style()
+    groot_st.display = DisplayMode.Grid
+    groot_st.width = Length.Px(310.0f32)
+    groot_st.gap_x = Length.Px(10.0f32)
+    groot_st.gap_y = Length.Px(10.0f32)
+    groot_st.grid_cols = [GridTrack.fr(1.0f32), GridTrack.fr(1.0f32)]
+    let groot = geng.new_node(groot_st, [ge0, ga1, ga2])
+    geng.compute_layout(groot, AvailableSpace.Definite(310.0f32), AvailableSpace.MaxContent)
+    let b_ge0 = geng.layout_bounds(ge0)
+    let b_ga1 = geng.layout_bounds(ga1)
+    let b_ga2 = geng.layout_bounds(ga2)
+    // Explicit item spans both columns (150 + 10 + 150 = 310), auto items land on row 2 without colliding!
+    assert(b_ge0.width() == 310.0f32 and b_ge0.top() == 0.0f32)
+    assert(b_ga1.top() == 50.0f32 and b_ga1.left() == 0.0f32 and b_ga1.width() == 150.0f32)
+    assert(b_ga2.top() == 50.0f32 and b_ga2.left() == 160.0f32 and b_ga2.width() == 150.0f32)
+    // Auto-height grid measures 40 + 10 + 30 = 80px
+    assert(geng.layout_bounds(groot).height() == 80.0f32)
+}

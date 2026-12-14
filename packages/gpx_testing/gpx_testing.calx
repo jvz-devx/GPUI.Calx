@@ -1,0 +1,484 @@
+/// Playwright-style UI test library: TextMatch, Locator, Loc shorthands, UiSession, and auto-rendering MountedSession<V: View>.
+import std.regex.{Regex}
+import gpx.accessibility.{AccessibilityAction, AccessibilityNode, AccessibilityRole}
+import gpx.element.{Element, UiCommand}
+import gpx.geometry.{Point}
+import gpx.input.{KeyDownEvent, PlatformInput}
+import gpx.keymap.{Keystroke, Modifiers}
+import gpx.view.{TypedView, TypedViewAdapter, View, ViewCx}
+import gpx_platform_headless.{TestAppContext}
+
+pub enum TextMatch {
+    Exact(String)
+    Substring(String)
+    CaseInsensitive(String)
+    Pattern(String)
+}
+
+impl TextMatch {
+    pub fn matches(self, candidate: String) -> bool {
+        return match self {
+            Exact(expected) => candidate == expected,
+            Substring(sub) => candidate.contains(sub),
+            CaseInsensitive(expected) => candidate.to_lower_root() == expected.to_lower_root(),
+            Pattern(pat) => match Regex.new(pat) {
+                ok(re) => {
+                    var compiled = re
+                    compiled.is_match(candidate)
+                },
+                err(_) => false,
+            },
+        }
+    }
+}
+
+pub enum LocatorQuery {
+    ByRole { role: AccessibilityRole, name: TextMatch? }
+    ByLabel(TextMatch)
+    ByText(TextMatch)
+    ByTestId(String)
+}
+
+pub struct Locator {
+    pub query: LocatorQuery
+    pub nth_index: usize? = none
+}
+
+impl Locator {
+    pub fn first(self) -> Locator {
+        return Locator { query: self.query.copy(), nth_index: some(0usize) }
+    }
+
+    pub fn nth(self, index: usize) -> Locator {
+        return Locator { query: self.query.copy(), nth_index: some(index) }
+    }
+
+    pub fn resolve(self, nodes: List<AccessibilityNode>) -> List<AccessibilityNode> {
+        var matched = List<AccessibilityNode>()
+        for n in nodes {
+            let ok_match = match self.query {
+                LocatorQuery.ByRole { role, name } => {
+                    if n.role != role {
+                        false
+                    } else if let m = name {
+                        m.matches(n.label)
+                    } else {
+                        true
+                    }
+                },
+                LocatorQuery.ByLabel(m) => m.matches(n.label),
+                LocatorQuery.ByText(m) => m.matches(n.label) or m.matches(n.value),
+                LocatorQuery.ByTestId(tid) => n.test_id == some(tid.copy()) or n.id == tid,
+            }
+            if ok_match {
+                matched.push(n.copy())
+            }
+        }
+        if let idx = self.nth_index {
+            var single = List<AccessibilityNode>()
+            if idx < matched.len() {
+                single.push(matched[idx].copy())
+            }
+            return single
+        }
+        return matched
+    }
+}
+
+/// Concise, aliasing-free locator factory (`Loc.button("Save")`, `Loc.test_id("inc")`, `Loc.role(...)`).
+pub struct Loc {}
+
+impl Loc {
+    pub fn role(r: AccessibilityRole) -> Locator {
+        return Locator { query: LocatorQuery.ByRole { role: r, name: none }, nth_index: none }
+    }
+
+    pub fn role_named(r: AccessibilityRole, name: String) -> Locator {
+        return Locator { query: LocatorQuery.ByRole { role: r, name: some(TextMatch.Exact(name.copy())) }, nth_index: none }
+    }
+
+    pub fn role_matching(r: AccessibilityRole, regex: String) -> Locator {
+        return Locator { query: LocatorQuery.ByRole { role: r, name: some(TextMatch.Pattern(regex.copy())) }, nth_index: none }
+    }
+
+    pub fn button(name: String) -> Locator { return Loc.role_named(AccessibilityRole.Button, name) }
+    pub fn checkbox(name: String) -> Locator { return Loc.role_named(AccessibilityRole.Checkbox, name) }
+    pub fn switch(name: String) -> Locator { return Loc.role_named(AccessibilityRole.Switch, name) }
+    pub fn tab(name: String) -> Locator { return Loc.role_named(AccessibilityRole.Tab, name) }
+    pub fn dialog(name: String) -> Locator { return Loc.role_named(AccessibilityRole.Dialog, name) }
+    pub fn text_area(name: String) -> Locator { return Loc.role_named(AccessibilityRole.TextArea, name) }
+    pub fn text_input(name: String) -> Locator { return Loc.role_named(AccessibilityRole.TextInput, name) }
+    pub fn menu_item(name: String) -> Locator { return Loc.role_named(AccessibilityRole.MenuItem, name) }
+    pub fn list_item(name: String) -> Locator { return Loc.role_named(AccessibilityRole.ListItem, name) }
+    pub fn label(s: String) -> Locator { return Locator { query: LocatorQuery.ByLabel(TextMatch.Exact(s.copy())), nth_index: none } }
+    pub fn text(s: String) -> Locator { return Locator { query: LocatorQuery.ByText(TextMatch.Substring(s.copy())), nth_index: none } }
+    pub fn test_id(id: String) -> Locator { return Locator { query: LocatorQuery.ByTestId(id.copy()), nth_index: none } }
+}
+
+pub struct UiSession {
+    pub cx: TestAppContext
+}
+
+impl UiSession {
+    pub fn open_headless(width: f32 = 800.0f32, height: f32 = 600.0f32, title: String = "Test") -> UiSession {
+        var cx = TestAppContext.new(width, height)
+        _ = cx.open_window(title)
+        return UiSession { cx }
+    }
+
+    /// Opens a headless session accepting untyped `f64` dimensions (e.g. `UiSession.open(800.0, 600.0, "App")`).
+    pub fn open(width: f64 = 800.0, height: f64 = 600.0, title: String = "Test") -> UiSession {
+        return UiSession.open_headless(f32.nearest(width), f32.nearest(height), title)
+    }
+
+    /// Mounts a `View` into an auto-updating, auto-rendering headless session.
+    pub fn mount<V: View>(view: own V, width: f64 = 800.0, height: f64 = 600.0, title: String = "App", dark: bool = true) -> MountedSession<V> {
+        var session = MountedSession<V> {
+            view,
+            cx: ViewCx.new(dark),
+            ui: UiSession.open(width, height, title),
+        }
+        session.redraw()
+        return session
+    }
+
+    /// Mounts a `TypedView<M>` with exhaustive enum message dispatch.
+    pub fn mount_typed<M, V: TypedView<M>>(view: own V, width: f64 = 800.0, height: f64 = 600.0, title: String = "App", dark: bool = true) -> MountedSession<TypedViewAdapter<M, V>> {
+        return UiSession.mount(TypedViewAdapter<M, V> { inner: view }, width, height, title, dark)
+    }
+
+    /// Mounts a `View` with a pre-configured `ViewCx` (useful when the view owns `State<T>` cells created from `cx`).
+    pub fn mount_with_cx<V: View>(view: own V, cx: own ViewCx, width: f64 = 800.0, height: f64 = 600.0, title: String = "App") -> MountedSession<V> {
+        var session = MountedSession<V> {
+            view,
+            cx,
+            ui: UiSession.open(width, height, title),
+        }
+        session.redraw()
+        return session
+    }
+
+    pub fn render(mut self, root: Element) {
+        self.cx.draw(root)
+    }
+
+    pub fn bind_key(mut self, spec: String, action: String, context: String = "") ! String {
+        let ctx_opt: String? = if context.len() > 0 { some(context.copy()) } else { none }
+        try self.cx.app.bind_key(spec, action, ctx_opt)
+    }
+
+    pub fn by_role(role: AccessibilityRole, name: String? = none) -> Locator {
+        let matcher: TextMatch? = if let n = name { some(TextMatch.Exact(n.copy())) } else { none }
+        return Locator { query: LocatorQuery.ByRole { role, name: matcher }, nth_index: none }
+    }
+
+    pub fn by_role_match(role: AccessibilityRole, matcher: own TextMatch) -> Locator {
+        return Locator { query: LocatorQuery.ByRole { role, name: some(matcher) }, nth_index: none }
+    }
+
+    pub fn by_label(label: String) -> Locator {
+        return Locator { query: LocatorQuery.ByLabel(TextMatch.Exact(label.copy())), nth_index: none }
+    }
+
+    pub fn by_text(text: String) -> Locator {
+        return Locator { query: LocatorQuery.ByText(TextMatch.Substring(text.copy())), nth_index: none }
+    }
+
+    pub fn by_test_id(tid: String) -> Locator {
+        return Locator { query: LocatorQuery.ByTestId(tid.copy()), nth_index: none }
+    }
+
+    pub fn matches(self, loc: Locator) -> List<AccessibilityNode> {
+        return loc.resolve(self.cx.ax_nodes())
+    }
+
+    pub fn single(self, loc: Locator) -> AccessibilityNode ! String {
+        let found = self.matches(loc)
+        if found.len() == 0 {
+            fail "Locator matched 0 elements\n{self.dump_tree()}"
+        }
+        if found.len() > 1 {
+            fail "Locator matched {found.len()} elements (strict mode requires 1)\n{self.dump_tree()}"
+        }
+        return found[0].copy()
+    }
+
+    /// Clicks the center of `loc` through real pointer hit-testing (never silently falls back to AX Press).
+    pub fn click(mut self, loc: Locator) -> List<UiCommand> ! String {
+        let node = try self.single(loc)
+        if node.disabled {
+            fail "Cannot click disabled element '{node.id}'"
+        }
+        let center: Point = node.bounds.center()
+        let cmds = self.cx.simulate_click(center)
+        if cmds.len() == 0 {
+            fail "Pointer click at ({center.x}, {center.y}) on '{node.id}' hit no clickable target (possible clipping or overlap)"
+        }
+        return cmds
+    }
+
+    /// Explicitly invokes Accessibility Press on `loc` (separate from pointer hit-testing).
+    pub fn activate_ax(mut self, loc: Locator) -> List<UiCommand> ! String {
+        let node = try self.single(loc)
+        if node.disabled {
+            fail "Cannot activate disabled element '{node.id}'"
+        }
+        return self.cx.dispatch_ax_action(node.id, AccessibilityAction.Press)
+    }
+
+    /// Dispatches real `KeyDown` text events for every rune in `text` to the currently focused element.
+    pub fn type_text(mut self, text: String) -> List<UiCommand> {
+        var all_cmds = List<UiCommand>()
+        for r in text.runes() {
+            let s = "{r}"
+            let cmds = self.cx.app.windows[0].dispatch_input(
+                PlatformInput.KeyDown(KeyDownEvent {
+                    keystroke: Keystroke {
+                        key: s.copy(),
+                        key_char: some(s),
+                        modifiers: Modifiers(),
+                    },
+                    is_held: false,
+                }),
+                self.cx.app.keymap,
+            )
+            for c in cmds { all_cmds.push(c.copy()) }
+        }
+        return all_cmds
+    }
+
+    pub fn click_button(mut self, name: String) -> List<UiCommand> ! String {
+        return try self.click(Loc.button(name))
+    }
+
+    pub fn click_test_id(mut self, id: String) -> List<UiCommand> ! String {
+        return try self.click(Loc.test_id(id))
+    }
+
+    pub fn press(mut self, keystrokes: String) -> List<UiCommand> ! String {
+        return try self.cx.simulate_keystrokes(keystrokes)
+    }
+
+    // --- Playwright-style Expect assertions ---
+    pub fn expect_visible(self, loc: Locator) ! String {
+        let node = try self.single(loc)
+        if not node.visible {
+            fail "Expected element '{node.id}' to be visible"
+        }
+    }
+
+    pub fn expect_button(self, name: String) ! String {
+        try self.expect_visible(Loc.button(name))
+    }
+
+    pub fn expect_hidden(self, loc: Locator) ! String {
+        let found = self.matches(loc)
+        for n in found {
+            if n.visible {
+                fail "Expected element '{n.id}' to be hidden"
+            }
+        }
+    }
+
+    pub fn expect_count(self, loc: Locator, expected: usize) ! String {
+        let found = self.matches(loc)
+        if found.len() != expected {
+            fail "Expected {expected} matching elements, found {found.len()}"
+        }
+    }
+
+    pub fn expect_checked(self, loc: Locator, expected: bool = true) ! String {
+        let node = try self.single(loc)
+        if node.checked != some(expected) {
+            fail "Expected element '{node.id}' checked={expected}"
+        }
+    }
+
+    pub fn expect_disabled(self, loc: Locator, expected: bool = true) ! String {
+        let node = try self.single(loc)
+        if node.disabled != expected {
+            fail "Expected element '{node.id}' disabled={expected}"
+        }
+    }
+
+    pub fn expect_value(self, loc: Locator, expected: String) ! String {
+        let node = try self.single(loc)
+        if node.value != expected {
+            fail "Expected element '{node.id}' value='{expected}', got '{node.value}'"
+        }
+    }
+
+    pub fn dump_tree(self) -> String {
+        var out = String("AccessibilityTree:\n")
+        for n in self.cx.ax_nodes() {
+            out.push_str("  - {n.role.ax_role_name()} id={n.id} label=\"{n.label}\" value=\"{n.value}\" visible={n.visible}\n")
+        }
+        return out
+    }
+}
+
+/// Auto-updating, auto-rendering session bound to a `View` implementation.
+pub struct MountedSession<V: View> {
+    pub view: V
+    pub cx: ViewCx
+    pub ui: UiSession
+}
+
+impl<V: View> MountedSession<V> {
+    /// Renders the mounted view while tracking reactive `State<T>` reads.
+    pub fn redraw(mut self) {
+        self.cx.states.begin_tracking()
+        let tree = self.view.render(mut self.cx)
+        self.cx.last_tracked_reads = self.cx.states.end_tracking()
+        for kb in self.cx.take_pending_key_bindings() {
+            match self.ui.cx.app.bind_key(kb.spec, kb.action, kb.context) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+        for ps in self.cx.take_pending_surfaces() {
+            self.ui.cx.app.windows[0].register_surface_pixels(ps.surface_id, ps.width, ps.height, ps.pixels)
+        }
+        self.cx.clear_dirty_after_render()
+        self.ui.render(tree)
+    }
+
+    /// Redraws only when explicitly dirty or a tracked `State<T>` / `Entity` changed. Returns true if redrawn.
+    pub fn redraw_if_dirty(mut self) -> bool {
+        if not self.cx.has_dirty_tracked_reads() {
+            return false
+        }
+        self.redraw()
+        return true
+    }
+
+    pub fn bind_key(mut self, spec: String, action: String, context: String = "") ! String {
+        try self.ui.bind_key(spec, action, context)
+    }
+
+    pub fn dispatch(mut self, cmds: List<UiCommand>) {
+        if cmds.len() == 0 {
+            return
+        }
+        for cmd in cmds {
+            self.view.update(cmd, mut self.cx)
+        }
+        self.redraw()
+    }
+
+    pub fn click(mut self, loc: Locator) ! String {
+        let cmds = try self.ui.click(loc)
+        self.dispatch(cmds)
+    }
+
+    pub fn click_button(mut self, name: String) ! String {
+        try self.click(Loc.button(name))
+    }
+
+    pub fn click_test_id(mut self, id: String) ! String {
+        try self.click(Loc.test_id(id))
+    }
+
+    pub fn press(mut self, keystrokes: String) ! String {
+        let cmds = try self.ui.press(keystrokes)
+        self.dispatch(cmds)
+    }
+
+    /// Types real character `KeyDown` events into the currently focused element and redraws.
+    pub fn type_text(mut self, text: String) {
+        let cmds = self.ui.type_text(text)
+        self.dispatch(cmds)
+    }
+
+    /// Clicks an input control via real pointer hit-testing, then types `text` through real `KeyDown` events.
+    pub fn fill(mut self, loc: Locator, text: String) ! String {
+        try self.click(loc)
+        self.type_text(text)
+    }
+
+    /// Explicitly triggers Accessibility Press on `loc` and updates the view.
+    pub fn activate_ax(mut self, loc: Locator) ! String {
+        let cmds = try self.ui.activate_ax(loc)
+        self.dispatch(cmds)
+    }
+
+    pub fn expect_visible(self, loc: Locator) ! String { try self.ui.expect_visible(loc) }
+    pub fn expect_button(self, name: String) ! String { try self.ui.expect_button(name) }
+    pub fn expect_hidden(self, loc: Locator) ! String { try self.ui.expect_hidden(loc) }
+    pub fn expect_count(self, loc: Locator, expected: usize) ! String { try self.ui.expect_count(loc, expected) }
+    pub fn expect_checked(self, loc: Locator, expected: bool = true) ! String { try self.ui.expect_checked(loc, expected) }
+    pub fn expect_disabled(self, loc: Locator, expected: bool = true) ! String { try self.ui.expect_disabled(loc, expected) }
+    pub fn expect_value(self, loc: Locator, expected: String) ! String { try self.ui.expect_value(loc, expected) }
+    pub fn capture_png(self) -> List<u8> { return self.ui.cx.capture_png() }
+    pub fn primitive_count(self) -> usize { return self.ui.cx.app.windows[0].scene.primitive_count() }
+    pub fn tracked_read_count(self) -> usize { return self.cx.last_tracked_reads.len() }
+}
+
+struct SampleCounterView {
+    pub count: i32 = 0
+}
+
+impl View for SampleCounterView {
+    fn render(self, cx: mut ViewCx) -> Element {
+        _ = cx.is_dark()
+        let btn = Element.div().id("counter").width(120.0).height(36.0).role(AccessibilityRole.Button).aria_label("Clicks: {self.count}").on_click("inc").text_child("Clicks: {self.count}")
+        return Element.div().size_full().child(btn)
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if cmd.is_action("inc") {
+            self.count += 1
+            cx.notify()
+        }
+    }
+}
+
+@test
+fn test_playwright_style_ui_session() ! String {
+    var app = UiSession.mount(SampleCounterView(), 400.0, 240.0, "Counter")
+    try app.expect_button("Clicks: 0")
+    try app.click_button("Clicks: 0")
+    assert(app.view.count == 1)
+    try app.expect_button("Clicks: 1")
+}
+
+enum TypedCounterMsg {
+    Inc
+    Reset
+}
+
+struct TypedCounter {
+    pub count: i32 = 0
+}
+
+impl TypedView<TypedCounterMsg> for TypedCounter {
+    fn render(self, cx: mut ViewCx) -> Element {
+        _ = cx.is_dark()
+        let btn = Element.div().id("inc").width(120.0).height(36.0).role(AccessibilityRole.Button).aria_label("Value: {self.count}").on_click("inc").text_child("Value: {self.count}")
+        return Element.div().size_full().child(btn)
+    }
+
+    fn decode(self, cmd: UiCommand) -> TypedCounterMsg? {
+        _ = self.count
+        if cmd.is_action("inc") { return some(TypedCounterMsg.Inc) }
+        if cmd.is_action("reset") { return some(TypedCounterMsg.Reset) }
+        return none
+    }
+
+    fn update_msg(mut self, msg: own TypedCounterMsg, cx: mut ViewCx) {
+        match msg {
+            TypedCounterMsg.Inc => self.count += 1,
+            TypedCounterMsg.Reset => self.count = 0,
+        }
+        cx.notify()
+    }
+}
+
+@test
+fn test_typed_view_enum_dispatch() ! String {
+    var app = UiSession.mount_typed<TypedCounterMsg, TypedCounter>(TypedCounter(), 360.0, 200.0, "Typed")
+    try app.expect_button("Value: 0")
+    try app.click_button("Value: 0")
+    assert(app.view.inner.count == 1)
+    try app.expect_button("Value: 1")
+}

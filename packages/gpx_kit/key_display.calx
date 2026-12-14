@@ -1,0 +1,64 @@
+/// Cross-platform shortcut display formatter (ports Gpx.ComponentKit KeyDisplay).
+import std.env.{os}
+import gpx.keymap.{parse_keystroke}
+
+pub enum KeyDisplayOs: u8 {
+    Host = 0
+    MacOs = 1
+    Windows = 2
+    Linux = 3
+}
+
+pub fn format_shortcut(spec: String, target_os: KeyDisplayOs = KeyDisplayOs.Host) -> String {
+    let resolved_mac = match target_os {
+        KeyDisplayOs.MacOs => true,
+        KeyDisplayOs.Windows => false,
+        KeyDisplayOs.Linux => false,
+        KeyDisplayOs.Host => os() == "macos",
+    }
+    let ok(ks) = parse_keystroke(spec, resolved_mac) else {
+        return spec.copy()
+    }
+    let key_upper = format_key_cap(ks.key, resolved_mac)
+    if resolved_mac {
+        var out = String()
+        if ks.modifiers.control { out.push_str("⌃") }
+        if ks.modifiers.alt { out.push_str("⌥") }
+        if ks.modifiers.shift { out.push_str("⇧") }
+        if ks.modifiers.platform { out.push_str("⌘") }
+        out.push_str(key_upper)
+        return out
+    }
+    var parts = List<String>()
+    if ks.modifiers.control { parts.push(String("Ctrl")) }
+    if ks.modifiers.alt { parts.push(String("Alt")) }
+    if ks.modifiers.shift { parts.push(String("Shift")) }
+    if ks.modifiers.platform { parts.push(String("Win")) }
+    parts.push(key_upper)
+    var out = String()
+    for i in 0usize..parts.len() {
+        if i > 0 { out.push_str("+") }
+        out.push_str(parts[i])
+    }
+    return out
+}
+
+fn format_key_cap(k: String, mac: bool) -> String {
+    if k == "enter" { return if mac { String("↩") } else { String("Enter") } }
+    if k == "escape" { return if mac { String("⎋") } else { String("Esc") } }
+    if k == "tab" { return if mac { String("⇥") } else { String("Tab") } }
+    if k == "backspace" { return if mac { String("⌫") } else { String("Backspace") } }
+    if k == "up" { return String("↑") }
+    if k == "down" { return String("↓") }
+    if k == "left" { return String("←") }
+    if k == "right" { return String("→") }
+    if k == "space" { return String("Space") }
+    return k.to_upper_root()
+}
+
+@test
+fn test_key_display() {
+    assert(format_shortcut("secondary-k", KeyDisplayOs.MacOs) == "⌘K")
+    assert(format_shortcut("secondary-k", KeyDisplayOs.Windows) == "Ctrl+K")
+    assert(format_shortcut("cmd-shift-p", KeyDisplayOs.MacOs) == "⇧⌘P")
+}

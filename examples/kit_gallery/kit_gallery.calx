@@ -1,0 +1,178 @@
+/// KitGallery example (ports examples/KitGallery): controls showcase, live dark/light theming, accent customization, and CommandPalette.
+import gpx.color.{rgb}
+import gpx.element.{Element, UiCommand}
+import gpx.ui.{text, vstack}
+import gpx.view.{View, ViewCx}
+import gpx_components.{handle_text_input_command}
+import gpx_components.text_edit_model.{TextEditModel}
+import gpx_desktop.{DesktopApp}
+import gpx_kit.{CommandPaletteItem, Kit, TabItemSpec, ToastItem, TreeNodeItem}
+import gpx_testing.{Loc, UiSession}
+
+pub struct GalleryState {
+    pub notifications: bool = true
+    pub newsletter: bool = false
+    pub density: usize = 1usize
+    pub qty: f64 = 4.0
+    pub lang_idx: usize = 0usize
+    pub lang_open: bool = false
+    pub due_day: i32 = 13
+    pub adv_expanded: bool = false
+    pub selected_tree_key: String
+    pub palette_open: bool = false
+    pub palette_query: TextEditModel
+    pub active_tab: String
+    pub progress: f64 = 65.0
+}
+
+impl GalleryState {
+    pub fn new() -> GalleryState {
+        return GalleryState {
+            selected_tree_key: String("gpx"),
+            palette_query: TextEditModel.new("", "Search commands..."),
+            active_tab: String("controls"),
+        }
+    }
+}
+
+impl View for GalleryState {
+    fn render(self, cx: mut ViewCx) -> Element {
+        cx.bind_key("secondary-k", "gallery::OpenPalette", "KitGallery")
+        let k = Kit.from_cx(cx).accent(rgb(0x3b82f6u32))
+        let dark = cx.is_dark()
+
+        let tabs: List<TabItemSpec> = [
+            TabItemSpec.of("controls", "Controls"),
+            TabItemSpec.of("tree", "Tree"),
+        ]
+        let controls_panel = vstack([
+            k.button(if dark { "Switch to Light" } else { "Switch to Dark" }).id("toggle-theme").primary().on_click("gallery::ToggleTheme").el(),
+            k.checkbox("Subscribe to updates", self.newsletter).id("chk-news").el(),
+            k.switch("Desktop notifications", self.notifications).id("sw-notif").el(),
+            k.radio_group("rg-density", ["Compact", "Comfortable", "Spacious"], self.density).el(),
+            k.progress("prog", self.progress).max(100.0).el(),
+            k.slider("vol", self.progress).range(0.0, 100.0).label("Volume").el(),
+            k.numeric("qty", self.qty),
+            k.select("lang", ["Calx", "Rust", "C#"], self.lang_idx).open(self.lang_open).el(),
+            k.date_picker("due", 2026, 12, self.due_day),
+            k.expander("exp-adv", "Advanced", self.adv_expanded, text("Hidden details")),
+        ]).gap_2()
+
+        let tree_nodes: List<TreeNodeItem> = [
+            TreeNodeItem.branch("src", "packages", 0, true, self.selected_tree_key == "src"),
+            TreeNodeItem.leaf("gpx", "gpx", 1, self.selected_tree_key == "gpx"),
+        ]
+        let panel = if self.active_tab == "controls" { controls_panel } else { k.tree("pkg-tree", tree_nodes) }
+        let main_view = vstack([
+            k.tabs("gallery-tabs", tabs, self.active_tab, panel),
+        ]).size_full().p_4().gap_3().key_context("KitGallery")
+
+        var overlays = List<Element>()
+        if self.palette_open {
+            let cmds: List<CommandPaletteItem> = [
+                CommandPaletteItem.of("theme", "Toggle Theme", "Appearance", "secondary-t"),
+                CommandPaletteItem.of("reset", "Reset Controls", "Gallery", "secondary-r"),
+            ]
+            overlays.push(k.command_palette("palette", self.palette_query, cmds))
+        }
+        overlays.push(k.toasts([ToastItem.info("t1", "Ready", "GPUI.Calx Kit Gallery")]))
+        return k.root_overlays(main_view, overlays)
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if handle_text_input_command(mut self.palette_query, "palette-search", cmd) {
+            cx.notify()
+            return
+        }
+        if cmd.is_action("gallery::ToggleTheme") {
+            cx.toggle_dark()
+        } else if cmd.is_action("gallery::OpenPalette") {
+            self.palette_open = true
+            cx.notify()
+        } else if cmd.is_action("chk-news::toggle") {
+            self.newsletter = not self.newsletter
+            cx.notify()
+        } else if cmd.is_action("sw-notif::toggle") {
+            self.notifications = not self.notifications
+            cx.notify()
+        } else if cmd.is_action("rg-density::select") {
+            if let idx = cmd.payload_usize() {
+                self.density = idx
+                cx.notify()
+            }
+        } else if cmd.is_action("vol::drag") and cmd.pressed {
+            let track_w = if cmd.delta.x > 1.0f32 { cmd.delta.x } else { 200.0f32 }
+            let raw = (f64(cmd.position.x) / f64(track_w)) * 100.0
+            self.progress = if raw < 0.0 { 0.0 } else if raw > 100.0 { 100.0 } else { raw }
+            cx.notify()
+        } else if cmd.kind == "ax_action" and cmd.target_id == "vol" {
+            let delta = if cmd.payload == "ax_decrement" { -5.0 } else { 5.0 }
+            let next = self.progress + delta
+            self.progress = if next < 0.0 { 0.0 } else if next > 100.0 { 100.0 } else { next }
+            cx.notify()
+        } else if cmd.is_action("qty::inc") {
+            self.qty += 1.0
+            cx.notify()
+        } else if cmd.is_action("qty::dec") {
+            if self.qty > 0.0 { self.qty -= 1.0 }
+            cx.notify()
+        } else if cmd.is_action("lang::toggle") {
+            self.lang_open = not self.lang_open
+            cx.notify()
+        } else if cmd.is_action("lang::pick") {
+            if let idx = cmd.payload_usize() {
+                self.lang_idx = idx
+                self.lang_open = false
+                cx.notify()
+            }
+        } else if cmd.is_action("due::open") {
+            self.due_day = if self.due_day >= 28 { 1 } else { self.due_day + 1 }
+            cx.notify()
+        } else if cmd.is_action("exp-adv::toggle") {
+            self.adv_expanded = not self.adv_expanded
+            cx.notify()
+        } else if cmd.is_action("gallery-tabs::select") {
+            self.active_tab = cmd.payload.copy()
+            cx.notify()
+        } else if cmd.is_action("pkg-tree::activate") {
+            self.selected_tree_key = cmd.payload.copy()
+            cx.notify()
+        } else if cmd.is_action("palette::run") {
+            if cmd.payload == "theme" {
+                cx.toggle_dark()
+            } else if cmd.payload == "reset" {
+                self.newsletter = false
+                self.notifications = true
+                self.qty = 4.0
+                self.progress = 65.0
+            }
+            self.palette_open = false
+            cx.notify()
+        }
+    }
+}
+
+fn main() {
+    let res = DesktopApp.run(GalleryState.new(), "GPUI.Calx KitGallery", 900.0, 640.0)
+    println("KitGallery ran on {res.backend}: frames={res.frames_drawn}, primitives={res.primitives}")
+}
+
+@test
+fn test_kit_gallery_theme_and_palette() ! String {
+    var app = UiSession.mount(GalleryState.new(), 900.0, 640.0, "KitGallery")
+    try app.click_button("Switch to Light")
+    assert(not app.cx.is_dark())
+    try app.click(Loc.checkbox("Subscribe to updates"))
+    assert(app.view.newsletter)
+    try app.click(Loc.switch("Desktop notifications"))
+    assert(not app.view.notifications)
+    try app.click_button("+")
+    assert(app.view.qty == 5.0)
+    try app.click_button("Advanced")
+    assert(app.view.adv_expanded)
+    try app.expect_visible(Loc.text("Hidden details").first())
+    try app.click(Loc.tab("Tree"))
+    assert(app.view.active_tab == "tree")
+    try app.press("secondary-k")
+    try app.expect_visible(Loc.dialog("Command Palette"))
+}

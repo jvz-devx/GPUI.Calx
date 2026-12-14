@@ -1,0 +1,50 @@
+/// macOS virtual key code (Carbon kVK_*) to GPUI key name mapping (ports Gpx.Platform.Mac KeyMap.cs).
+import gpx.keymap.{Keystroke, Modifiers}
+
+pub fn key_name_from_macos_keycode(code: u16, unmod_char: String = "") -> String {
+    if code == 36u16 { return String("enter") }
+    if code == 48u16 { return String("tab") }
+    if code == 49u16 { return String("space") }
+    if code == 51u16 { return String("backspace") }
+    if code == 53u16 { return String("escape") }
+    if code == 117u16 { return String("delete") }
+    if code == 115u16 { return String("home") }
+    if code == 119u16 { return String("end") }
+    if code == 116u16 { return String("pageup") }
+    if code == 121u16 { return String("pagedown") }
+    if code == 123u16 { return String("left") }
+    if code == 124u16 { return String("right") }
+    if code == 125u16 { return String("down") }
+    if code == 126u16 { return String("up") }
+    if code == 122u16 { return String("f1") }
+    if code == 120u16 { return String("f2") }
+    if code == 99u16 { return String("f3") }
+    if code == 118u16 { return String("f4") }
+    if code == 96u16 { return String("f5") }
+    if code == 97u16 { return String("f6") }
+    if code == 98u16 { return String("f7") }
+    if code == 100u16 { return String("f8") }
+    if code == 101u16 { return String("f9") }
+    if code == 109u16 { return String("f10") }
+    if code == 103u16 { return String("f11") }
+    if code == 111u16 { return String("f12") }
+    if unmod_char.len() > 0 {
+        return unmod_char.to_lower_root()
+    }
+    return "key_{code}"
+}
+
+pub fn keystroke_from_macos(code: u16, mod_bits: u32, chars: String, unmod: String) -> Keystroke {
+    let key = key_name_from_macos_keycode(code, unmod)
+    let mods = Modifiers.from_bits(mod_bits)
+    let kc: String? = if chars.len() > 0 { some(chars.copy()) } else { none }
+    return Keystroke { modifiers: mods, key, key_char: kc }
+}
+
+@test
+fn test_macos_keymap() {
+    assert(key_name_from_macos_keycode(36u16) == "enter")
+    assert(key_name_from_macos_keycode(126u16) == "up")
+    let ks = keystroke_from_macos(40u16, 8u32, "k", "k")
+    assert(ks.key == "k" and ks.modifiers.platform)
+}

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>GPUI.Calx WebAssembly Host</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0f111a; overflow: hidden; }
+    #gpx-canvas { display: block; width: 320px; height: 200px; }
+  </style>
+</head>
+<body>
+  <canvas id="gpx-canvas" tabindex="0"></canvas>
+  <pre id="gpx-test-status">booting</pre>
+  <script type="module">
+    import { start } from "./browser.js";
+    const canvas = document.getElementById("gpx-canvas");
+    const status = document.getElementById("gpx-test-status");
+    try {
+      await start("./gpx_web.wasm", canvas);
+      if (new URLSearchParams(location.search).get("autotest") === "1") {
+        // Trigger a real DOM pointer click inside the rendered button and verify live DOM + Canvas updates!
+        const rect = canvas.getBoundingClientRect();
+        canvas.dispatchEvent(new PointerEvent("pointermove", { clientX: rect.left + 40, clientY: rect.top + 20, isPrimary: true, pointerId: 1 }));
+        const cursorAfterHover = canvas.style.cursor;
+        canvas.dispatchEvent(new PointerEvent("pointerdown", { clientX: rect.left + 40, clientY: rect.top + 20, button: 0, buttons: 1, isPrimary: true, pointerId: 1 }));
+        canvas.dispatchEvent(new PointerEvent("pointerup", { clientX: rect.left + 40, clientY: rect.top + 20, button: 0, buttons: 0, isPrimary: true, pointerId: 1 }));
+        canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp" }));
+        const ctx = canvas.getContext("2d");
+        const px = ctx.getImageData(40, 20, 1, 1).data;
+        const btnEl = document.querySelector("#gpx-tree [role='button']");
+        status.textContent = JSON.stringify({
+          ok: true,
+          renderer: canvas.dataset.renderer,
+          cursor: cursorAfterHover,
+          ariaLabel: btnEl ? btnEl.getAttribute("aria-label") : "",
+          pixel: [px[0], px[1], px[2], px[3]],
+          canvasWidth: canvas.width,
+          canvasHeight: canvas.height,
+        });
+      } else {
+        status.textContent = "ready";
+      }
+    } catch (err) {
+      status.textContent = "ERROR: " + String(err);
+    }
+  </script>
+</body>
+</html>

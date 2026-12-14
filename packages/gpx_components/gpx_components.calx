@@ -1,0 +1,360 @@
+/// GPUI.Calx reusable TextInput and Grid components (ports Gpx.Components).
+import gpx.accessibility.{AccessibilityRole}
+import gpx.element.{Element, UiCommand}
+import gpx.focus.{FocusHandle}
+import gpx.grid.{Length}
+import gpx.keymap.{Modifiers}
+import gpx.style.{Theme}
+import gpx.text_style.{HighlightRange, HighlightStyle, StyledText, UnderlineStyle}
+import text_edit_model.{TextEditModel}
+
+/// Applies a `key_down` / IME `UiCommand` targeting `input_id` directly to a `TextEditModel`, supporting word nav, shift-selection, home/end, undo/redo, IME composition, and multiline enter.
+pub fn handle_text_input_command(model: mut TextEditModel, input_id: String, cmd: UiCommand) -> bool {
+    if cmd.target_id != input_id {
+        return false
+    }
+    if cmd.kind == "ime_mark" {
+        let sel_s: usize? = if cmd.delta.x >= 1.0f32 { some(usize.wrap(i32.saturate(cmd.delta.x - 1.0f32))) } else { none }
+        let sel_e: usize? = if cmd.delta.y >= 1.0f32 { some(usize.wrap(i32.saturate(cmd.delta.y - 1.0f32))) } else { none }
+        if cmd.action_name == "ime_mark_range" {
+            let rs = usize.wrap(i32.saturate(cmd.position.x))
+            let re = usize.wrap(i32.saturate(cmd.position.y))
+            model.set_marked_text_in_range(rs, re, cmd.payload, sel_s, sel_e)
+        } else if sel_s != none {
+            let (s0, e0) = if let ms = model.marked_start { (ms, model.marked_end ?? ms) } else { model.selection_range() }
+            model.set_marked_text_in_range(s0, e0, cmd.payload, sel_s, sel_e)
+        } else {
+            model.set_marked_text(cmd.payload)
+        }
+        return true
+    }
+    if cmd.kind == "ime_unmark" {
+        model.unmark_text()
+        return true
+    }
+    if cmd.kind != "key_down" {
+        return false
+    }
+    if cmd.action_name == "ime_insert" {
+        if cmd.delta.x > 0.0f32 {
+            let rs = usize.wrap(i32.saturate(cmd.position.x))
+            let re = usize.wrap(i32.saturate(cmd.position.y))
+            model.replace_byte_range(rs, re, cmd.payload)
+        } else {
+            model.insert_text(cmd.payload)
+        }
+        return true
+    }
+    let key = cmd.action_name.to_lower_root()
+    let primary = cmd.modifiers.platform or cmd.modifiers.control
+    if key == "backspace" {
+        if cmd.modifiers.alt {
+            model.delete_word_backward()
+        } else {
+            model.backspace()
+        }
+        return true
+    }
+    if key == "delete" {
+        if cmd.modifiers.alt {
+            model.delete_word_forward()
+        } else {
+            model.delete_forward()
+        }
+        return true
+    }
+    if key == "left" {
+        if cmd.modifiers.alt {
+            model.move_word_left(cmd.modifiers.shift)
+        } else {
+            model.move_left(cmd.modifiers.shift)
+        }
+        return true
+    }
+    if key == "right" {
+        if cmd.modifiers.alt {
+            model.move_word_right(cmd.modifiers.shift)
+        } else {
+            model.move_right(cmd.modifiers.shift)
+        }
+        return true
+    }
+    if key == "home" {
+        model.move_home(cmd.modifiers.shift)
+        return true
+    }
+    if key == "end" {
+        model.move_end(cmd.modifiers.shift)
+        return true
+    }
+    if key == "up" {
+        model.move_up(cmd.modifiers.shift)
+        return true
+    }
+    if key == "down" {
+        model.move_down(cmd.modifiers.shift)
+        return true
+    }
+    if key == "enter" or key == "return" {
+        if model.multiline {
+            model.insert_text("\n")
+            return true
+        }
+        return false
+    }
+    if primary and key == "a" {
+        model.select_all()
+        return true
+    }
+    if primary and key == "z" {
+        if cmd.modifiers.shift {
+            _ = model.redo()
+        } else {
+            _ = model.undo()
+        }
+        return true
+    }
+    if cmd.modifiers.control and key == "y" {
+        _ = model.redo()
+        return true
+    }
+    if not primary and cmd.payload.len() > 0 {
+        model.insert_text(cmd.payload)
+        return true
+    }
+    return false
+}
+
+/// Applies keyboard, IME, and Cmd/Ctrl+C/X/V clipboard shortcuts to a `TextEditModel`.
+pub fn handle_text_input_command_with_clipboard(model: mut TextEditModel, input_id: String, cmd: UiCommand, clipboard: mut String) -> bool {
+    if cmd.target_id != input_id {
+        return false
+    }
+    if cmd.kind == "key_down" {
+        let key = cmd.action_name.to_lower_root()
+        let primary = cmd.modifiers.platform or cmd.modifiers.control
+        if primary and key == "c" {
+            let copied = model.copy_selection()
+            if copied.len() > 0 { clipboard = copied }
+            return true
+        }
+        if primary and key == "x" {
+            let cut = model.cut_selection()
+            if cut.len() > 0 { clipboard = cut }
+            return true
+        }
+        if primary and key == "v" {
+            if clipboard.len() > 0 { model.insert_text(clipboard) }
+            return true
+        }
+    }
+    return handle_text_input_command(mut model, input_id, cmd)
+}
+
+/// Renders a styled `TextInput` element from a `TextEditModel`, including visible selection highlight, rune-accurate caret bar, and IME marked-text underline.
+pub fn render_text_input(
+    id: String,
+    model: TextEditModel,
+    theme: Theme,
+    focus: FocusHandle? = none,
+    aria_label: String = "",
+    focused: bool = true,
+) -> Element {
+    let has_text = model.text.len() > 0
+    let shown = if has_text { model.display_text() } else { model.placeholder.copy() }
+    let fg = if has_text { theme.foreground } else { theme.muted_foreground }
+    let role = if model.multiline { AccessibilityRole.TextArea } else { AccessibilityRole.TextInput }
+
+    let line_h = 20.0f32
+    let (sel_start, sel_end) = model.selection_range()
+    let caret_prefix = model.caret_line_prefix_display()
+    var content_el = Element.div().relative().flex_row().items_center().flex_1()
+
+    if has_text and (sel_end > sel_start or (model.marked_start != none and model.marked_end != none)) {
+        var st = StyledText.new(shown)
+        if sel_end > sel_start {
+            st.highlights.push(HighlightRange {
+                start: model.display_byte_offset(sel_start),
+                end: model.display_byte_offset(sel_end),
+                style: HighlightStyle {
+                    background_color: some(theme.accent.opacity(0.35f32)),
+                },
+            })
+        }
+        if let ms = model.marked_start {
+            if let me = model.marked_end {
+                if me > ms {
+                    st.highlights.push(HighlightRange {
+                        start: model.display_byte_offset(ms),
+                        end: model.display_byte_offset(me),
+                        style: HighlightStyle {
+                            underline: some(UnderlineStyle { thickness: 1.5f32, color: some(theme.accent), wavy: true }),
+                        },
+                    })
+                }
+            }
+        }
+        content_el = content_el.child(Element.styled_text(st).text_color(fg))
+    } else {
+        content_el = content_el.text_color(fg).text_child(shown)
+    }
+
+    // Proportional TextSystem-measured caret bar when focused
+    let (caret_line, _caret_col) = model.cursor_line_and_col()
+    let caret_y_off = f32.nearest(caret_line) * line_h
+    if focused {
+        let caret_y = 1.0f32 + caret_y_off
+        let caret = Element.div().id("{id}-caret").absolute().left(Length.Px(0.0f32)).top(Length.Px(caret_y)).caret_prefix(caret_prefix).w_px(1.5f32).h_px(16.0f32).bg(theme.accent)
+        content_el = content_el.child(caret)
+    }
+
+    var el = Element.div().id(id).flex_row().items_center().px_px(10.0f32).py_px(6.0f32).bg(theme.surface).border_1().border_color(theme.border).rounded_md().cursor_text().role(role).aria_value(if model.secure { String() } else { model.text.copy() }).aria_placeholder(model.placeholder).aria_selection(i32.wrap(sel_start), i32.wrap(sel_end), caret_prefix, caret_y_off).on_click("focus_input", id).child(content_el)
+    if aria_label.len() > 0 {
+        el = el.aria_label(aria_label)
+    }
+    if model.secure {
+        el = el.aria_secure(i32.wrap(model.rune_count()))
+    }
+    if let fh = focus {
+        el = el.track_focus(fh)
+    }
+    return el
+}
+
+pub struct GridCellCoord {
+    pub row: usize = 0
+    pub col: usize = 0
+}
+
+pub struct GridSelectionRange {
+    pub anchor: GridCellCoord = GridCellCoord()
+    pub active: GridCellCoord = GridCellCoord()
+}
+
+impl GridSelectionRange {
+    pub fn normalized(self) -> (usize, usize, usize, usize) {
+        let r0 = if self.anchor.row <= self.active.row { self.anchor.row } else { self.active.row }
+        let r1 = if self.anchor.row >= self.active.row { self.anchor.row } else { self.active.row }
+        let c0 = if self.anchor.col <= self.active.col { self.anchor.col } else { self.active.col }
+        let c1 = if self.anchor.col >= self.active.col { self.anchor.col } else { self.active.col }
+        return (r0, r1, c0, c1)
+    }
+
+    pub fn contains(self, row: usize, col: usize) -> bool {
+        let (r0, r1, c0, c1) = self.normalized()
+        return row >= r0 and row <= r1 and col >= c0 and col <= c1
+    }
+}
+
+pub struct VirtualGridState {
+    pub row_count: usize = 0
+    pub col_count: usize = 0
+    pub row_height: f32 = 28.0f32
+    pub scroll_y: f32 = 0.0f32
+    pub viewport_height: f32 = 400.0f32
+    pub selection: GridSelectionRange = GridSelectionRange()
+    pub editing: GridCellCoord? = none
+    pub editor: TextEditModel
+}
+
+impl VirtualGridState {
+    pub fn new(row_count: usize, col_count: usize, row_height: f32 = 28.0f32) -> VirtualGridState {
+        return VirtualGridState {
+            row_count,
+            col_count,
+            row_height,
+            editor: TextEditModel.new(),
+        }
+    }
+
+    pub fn visible_row_range(self) -> (usize, usize) {
+        if self.row_count == 0 or self.row_height <= 0.0f32 {
+            return (0usize, 0usize)
+        }
+        let first = usize.wrap(i32.saturate((self.scroll_y / self.row_height).floor()))
+        let count = usize.wrap(i32.saturate((self.viewport_height / self.row_height).ceil())) + 2usize
+        let clamped_first = if first >= self.row_count { self.row_count } else { first }
+        let end = if clamped_first + count > self.row_count { self.row_count } else { clamped_first + count }
+        return (clamped_first, end)
+    }
+
+    pub fn move_active(mut self, dr: i32, dc: i32, extend: bool = false) {
+        if self.row_count == 0 or self.col_count == 0 {
+            return
+        }
+        let cur_r = i32.wrap(self.selection.active.row) + dr
+        let cur_c = i32.wrap(self.selection.active.col) + dc
+        let max_r = i32.wrap(self.row_count - 1)
+        let max_c = i32.wrap(self.col_count - 1)
+        let nr = usize.wrap(if cur_r < 0 { 0 } else if cur_r > max_r { max_r } else { cur_r })
+        let nc = usize.wrap(if cur_c < 0 { 0 } else if cur_c > max_c { max_c } else { cur_c })
+        self.selection.active = GridCellCoord { row: nr, col: nc }
+        if not extend {
+            self.selection.anchor = self.selection.active
+        }
+    }
+
+    pub fn begin_edit(mut self, initial_value: String) {
+        self.editing = some(self.selection.active)
+        self.editor = TextEditModel.new(initial_value)
+        self.editor.select_all()
+    }
+
+    pub fn commit_edit(mut self) -> (GridCellCoord, String)? {
+        let coord = self.editing else {
+            return none
+        }
+        self.editing = none
+        return some((coord, self.editor.text.copy()))
+    }
+}
+
+@test
+fn test_components_input_and_virtual_grid() {
+    var m = TextEditModel.new("hello world", "Type here")
+    m.multiline = true
+    let el = render_text_input("name-input", m, Theme.dark(), none, "Name")
+    assert(el.props.role == some(AccessibilityRole.TextInput) or el.props.role == some(AccessibilityRole.TextArea))
+
+    // Keyboard editing with modifiers: Alt+Backspace deletes "world", Cmd+Z undoes, Enter inserts newline
+    let alt_mod = Modifiers { alt: true }
+    let cmd_mod = Modifiers { platform: true }
+    let shift_mod = Modifiers { shift: true }
+    assert(handle_text_input_command(mut m, "name-input", UiCommand { kind: String("key_down"), target_id: String("name-input"), action_name: String("backspace"), payload: String(), modifiers: alt_mod }))
+    assert(m.text == "hello ")
+    assert(handle_text_input_command(mut m, "name-input", UiCommand { kind: String("key_down"), target_id: String("name-input"), action_name: String("z"), payload: String("z"), modifiers: cmd_mod }))
+    assert(m.text == "hello world")
+    assert(handle_text_input_command(mut m, "name-input", UiCommand { kind: String("key_down"), target_id: String("name-input"), action_name: String("enter"), payload: String(), modifiers: Modifiers() }))
+    assert(m.text == "hello world\n")
+    m.insert_text("ab")
+    // Line-scoped Shift+Home selects only current line ("ab"), while Cmd+A selects whole document!
+    assert(handle_text_input_command(mut m, "name-input", UiCommand { kind: String("key_down"), target_id: String("name-input"), action_name: String("home"), payload: String(), modifiers: shift_mod }))
+    assert(m.selected_text() == "ab")
+    assert(handle_text_input_command(mut m, "name-input", UiCommand { kind: String("key_down"), target_id: String("name-input"), action_name: String("backspace"), payload: String(), modifiers: Modifiers() }))
+    assert(handle_text_input_command(mut m, "name-input", UiCommand { kind: String("key_down"), target_id: String("name-input"), action_name: String("a"), payload: String("a"), modifiers: cmd_mod }))
+    assert(m.selected_text() == "hello world\n")
+
+    // Secure password selection must map to 3-byte bullet UTF-8 offsets without slicing mid-rune
+    var sec = TextEditModel.new("abcd", "Password", false, true)
+    sec.anchor = 1usize
+    sec.cursor = 3usize
+    assert(sec.display_byte_offset(1usize) == 3usize and sec.display_byte_offset(3usize) == 9usize)
+    let _sec_el = render_text_input("pw", sec, Theme.dark(), none, "Password", true)
+
+    // Clipboard Cmd+C / Cmd+V and IME mark -> commit replacement via handle_text_input_command
+    var clip = String()
+    assert(handle_text_input_command_with_clipboard(mut m, "name-input", UiCommand { kind: String("key_down"), target_id: String("name-input"), action_name: String("c"), payload: String("c"), modifiers: cmd_mod }, mut clip))
+    assert(clip == "hello world\n")
+    assert(handle_text_input_command(mut m, "name-input", UiCommand { kind: String("ime_mark"), target_id: String("name-input"), action_name: String("ime_mark"), payload: String("にほん") }))
+    assert(m.text == "にほん")
+    assert(handle_text_input_command(mut m, "name-input", UiCommand { kind: String("key_down"), target_id: String("name-input"), action_name: String("ime_insert"), payload: String("日本") }))
+    assert(m.text == "日本")
+
+    var grid = VirtualGridState.new(100_000usize, 6usize, 28.0f32)
+    grid.viewport_height = 280.0f32
+    let (s, e) = grid.visible_row_range()
+    assert(s == 0usize and e <= 14usize)
+    grid.move_active(3, 2, true)
+    assert(grid.selection.contains(2usize, 1usize))
+    assert(not grid.selection.contains(5usize, 1usize))
+}

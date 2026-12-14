@@ -1,0 +1,441 @@
+/// Platform abstractions, WindowOptions, Clipboard, Displays, Prompts, Power/Thermal, Timers, SystemWindowTabs.
+import color.{Rgba, rgb}
+import geometry.{Bounds, Point, Size}
+
+pub enum WindowAppearance: i32 {
+    Light = 0
+    VibrantLight = 1
+    Dark = 2
+    VibrantDark = 3
+}
+
+pub enum WindowKind: i32 {
+    Normal = 0
+    PopUp = 1
+    Dialog = 2
+}
+
+pub enum WindowBackgroundAppearance: i32 {
+    Opaque = 0
+    Transparent = 1
+    Blurred = 2
+}
+
+pub enum PowerMode: i32 {
+    Normal = 0
+    LowPower = 1
+}
+
+pub enum ThermalState: i32 {
+    Nominal = 0
+    Fair = 1
+    Serious = 2
+    Critical = 3
+}
+
+pub enum DesktopRendererRequest: u8 {
+    Auto = 0
+    BuiltIn = 1
+    Metal = 2
+    CoreGraphics = 3
+    Wgpu = 4
+    Direct3D11 = 5
+    Software = 6
+}
+
+pub struct RendererInfo {
+    pub backend_name: String
+    pub device_name: String
+    pub is_hardware: bool = false
+    pub supports_surfaces: bool = true
+    pub supports_paths: bool = true
+    pub supports_inset_shadows: bool = true
+    pub supports_patterns: bool = true
+}
+
+impl RendererInfo {
+    pub fn software() -> RendererInfo {
+        return RendererInfo {
+            backend_name: String("software"),
+            device_name: String("GPUI.Calx SoftwareRaster"),
+            is_hardware: false,
+        }
+    }
+}
+
+pub struct ScrollbarSettings {
+    pub auto_hide: bool = true
+    pub jump_to_click: bool = false
+}
+
+pub struct DisplayInfo {
+    pub id: u32 = 1u32
+    pub is_primary: bool = true
+    pub bounds: Bounds = Bounds { origin: Point(), size: Size { width: 1440.0f32, height: 900.0f32 } }
+    pub visible_bounds: Bounds = Bounds { origin: Point(), size: Size { width: 1440.0f32, height: 875.0f32 } }
+    pub scale_factor: f32 = 1.0f32
+    pub refresh_hz: f32 = 60.0f32
+}
+
+pub struct WindowOptions {
+    pub title: String
+    pub bounds: Bounds? = none
+    pub size: Size = Size { width: 800.0f32, height: 600.0f32 }
+    pub min_size: Size = Size { width: 200.0f32, height: 120.0f32 }
+    pub scale_factor: f32 = 1.0f32
+    pub focus: bool = true
+    pub show: bool = true
+    pub resizable: bool = true
+    pub movable: bool = true
+    pub kind: WindowKind = WindowKind.Normal
+    pub background_appearance: WindowBackgroundAppearance = WindowBackgroundAppearance.Opaque
+    pub clear_color: Rgba = Rgba { r: 0.067f32, g: 0.075f32, b: 0.094f32, a: 1.0f32 }
+    pub renderer: DesktopRendererRequest = DesktopRendererRequest.Auto
+    pub titlebar_transparent: bool = false
+    pub app_owns_titlebar_drag: bool = false
+    pub use_display_p3: bool = false
+    pub tabbing_identifier: String? = none
+    pub inactive_frame_interval_ns: i64? = some(33_333_333i64)
+    pub low_power_frame_interval_ns: i64? = some(33_333_333i64)
+    pub thermal_frame_interval_ns: i64? = some(16_666_667i64)
+}
+
+impl WindowOptions {
+    pub fn default_options(title: String = "GPUI.Calx") -> WindowOptions {
+        return WindowOptions {
+            title: title.copy(),
+            clear_color: rgb(0x111318u32),
+        }
+    }
+}
+
+pub struct ClipboardEntry {
+    pub mime_type: String
+    pub data: List<u8>
+}
+
+pub struct ClipboardItem {
+    pub text: String? = none
+    pub metadata: String? = none
+    pub entries: List<ClipboardEntry>
+}
+
+impl ClipboardItem {
+    pub fn from_string(text: String) -> ClipboardItem {
+        return ClipboardItem {
+            text: some(text.copy()),
+            metadata: none,
+            entries: List<ClipboardEntry>(),
+        }
+    }
+
+    pub fn from_string_with_metadata(text: String, metadata: String) -> ClipboardItem {
+        return ClipboardItem {
+            text: some(text.copy()),
+            metadata: some(metadata.copy()),
+            entries: List<ClipboardEntry>(),
+        }
+    }
+}
+
+pub enum PromptLevel: i32 {
+    Info = 0
+    Warning = 1
+    Critical = 2
+}
+
+pub enum PromptButtonKind: i32 {
+    Ok = 0
+    Cancel = 1
+    Other = 2
+}
+
+pub struct PromptButton {
+    pub label: String
+    pub kind: PromptButtonKind = PromptButtonKind.Other
+}
+
+pub struct PromptOptions {
+    pub level: PromptLevel = PromptLevel.Info
+    pub message: String
+    pub detail: String
+    pub buttons: List<PromptButton>
+}
+
+pub struct PathPromptOptions {
+    pub files: bool = true
+    pub directories: bool = false
+    pub multiple: bool = false
+    pub save: bool = false
+    pub prompt: String
+    pub directory: String
+    pub suggested_name: String
+}
+
+pub enum SystemWindowTabAction: i32 {
+    MoveToNewWindow = 0
+    MergeAll = 1
+    SelectNext = 2
+    SelectPrevious = 3
+    ToggleBar = 4
+}
+
+pub struct SystemWindowTab {
+    pub window_id: u64
+    pub title: String
+    pub tabbing_id: String
+    pub active: bool = false
+}
+
+pub struct SystemWindowTabs {
+    pub tabs: List<SystemWindowTab>
+    pub tab_bar_visible: bool = false
+}
+
+impl SystemWindowTabs {
+    pub fn new() -> SystemWindowTabs {
+        return SystemWindowTabs { tabs: List<SystemWindowTab>(), tab_bar_visible: false }
+    }
+
+    pub fn register(mut self, window_id: u64, title: String, tabbing_id: String = "") {
+        self.tabs.push(SystemWindowTab {
+            window_id,
+            title: title.copy(),
+            tabbing_id: tabbing_id.copy(),
+            active: true,
+        })
+    }
+
+    pub fn unregister(mut self, window_id: u64) {
+        self.tabs.retain(|t| t.window_id != window_id)
+    }
+
+    pub fn update_title(mut self, window_id: u64, title: String) {
+        for t in mut self.tabs {
+            if t.window_id == window_id {
+                t.title = title.copy()
+            }
+        }
+    }
+
+    pub fn tabs_in_group(self, window_id: u64) -> List<SystemWindowTab> {
+        var group_id = String()
+        var found = false
+        for t in self.tabs {
+            if t.window_id == window_id {
+                group_id = t.tabbing_id.copy()
+                found = true
+                break
+            }
+        }
+        var out = List<SystemWindowTab>()
+        if not found {
+            return out
+        }
+        if group_id.len() == 0 {
+            for t in self.tabs {
+                if t.window_id == window_id {
+                    out.push(t.copy())
+                }
+            }
+            return out
+        }
+        for t in self.tabs {
+            if t.tabbing_id == group_id {
+                out.push(t.copy())
+            }
+        }
+        return out
+    }
+}
+
+pub struct ScheduledTimer {
+    pub id: u64
+    pub due_ns: i64
+    pub tag: String
+    pub cancelled: bool = false
+}
+
+/// Deterministic priority timer queue used by headless and desktop dispatchers.
+pub struct TimerQueue {
+    next_id: u64 = 1u64
+    pub now_ns: i64 = 0i64
+    pub timers: List<ScheduledTimer>
+}
+
+impl TimerQueue {
+    pub fn new() -> TimerQueue {
+        return TimerQueue { next_id: 1u64, now_ns: 0i64, timers: List<ScheduledTimer>() }
+    }
+
+    pub fn schedule_after(mut self, delay_ns: i64, tag: String = "") -> u64 {
+        let id = self.next_id
+        self.next_id += 1u64
+        let clamped = if delay_ns < 0 { 0i64 } else { delay_ns }
+        self.timers.push(ScheduledTimer {
+            id,
+            due_ns: self.now_ns + clamped,
+            tag: tag.copy(),
+            cancelled: false,
+        })
+        return id
+    }
+
+    pub fn cancel(mut self, id: u64) {
+        for t in mut self.timers {
+            if t.id == id {
+                t.cancelled = true
+            }
+        }
+    }
+
+    pub fn advance_to(mut self, target_ns: i64) -> List<ScheduledTimer> {
+        if target_ns > self.now_ns {
+            self.now_ns = target_ns
+        }
+        var fired = List<ScheduledTimer>()
+        var remaining = List<ScheduledTimer>()
+        for t in self.timers {
+            if t.cancelled {
+                continue
+            }
+            if t.due_ns <= self.now_ns {
+                fired.push(t.copy())
+            } else {
+                remaining.push(t.copy())
+            }
+        }
+        fired.sort_by_key(|t| t.due_ns)
+        self.timers = remaining
+        return fired
+    }
+
+    pub fn pending_count(self) -> usize {
+        var n: usize = 0
+        for t in self.timers {
+            if not t.cancelled {
+                n += 1
+            }
+        }
+        return n
+    }
+}
+
+pub struct DeferredTask {
+    pub id: u64
+    pub due_ns: i64
+    pub tag: String
+    pub payload: String
+    pub cancelled: bool = false
+}
+
+/// Deterministic foreground/background executor with virtual clock and `run_until_parked`.
+pub struct BackgroundExecutor {
+    next_id: u64 = 1u64
+    pub now_ns: i64 = 0i64
+    pub tasks: List<DeferredTask>
+    pub executed_count: u64 = 0u64
+}
+
+impl BackgroundExecutor {
+    pub fn new() -> BackgroundExecutor {
+        return BackgroundExecutor {
+            next_id: 1u64,
+            now_ns: 0i64,
+            tasks: List<DeferredTask>(),
+            executed_count: 0u64,
+        }
+    }
+
+    pub fn spawn_deferred(mut self, tag: String, payload: String = "") -> u64 {
+        return self.schedule_after(0i64, tag, payload)
+    }
+
+    pub fn schedule_after(mut self, delay_ns: i64, tag: String, payload: String = "") -> u64 {
+        let id = self.next_id
+        self.next_id += 1u64
+        let d = if delay_ns < 0i64 { 0i64 } else { delay_ns }
+        self.tasks.push(DeferredTask {
+            id,
+            due_ns: self.now_ns + d,
+            tag: tag.copy(),
+            payload: payload.copy(),
+            cancelled: false,
+        })
+        return id
+    }
+
+    pub fn cancel(mut self, id: u64) {
+        for t in mut self.tasks {
+            if t.id == id {
+                t.cancelled = true
+            }
+        }
+    }
+
+    pub fn advance_clock(mut self, delta_ns: i64) -> List<DeferredTask> {
+        if delta_ns > 0i64 {
+            self.now_ns += delta_ns
+        }
+        return self.run_until_parked()
+    }
+
+    pub fn run_until_parked(mut self) -> List<DeferredTask> {
+        var ready = List<DeferredTask>()
+        var remaining = List<DeferredTask>()
+        for t in self.tasks {
+            if t.cancelled {
+                continue
+            }
+            if t.due_ns <= self.now_ns {
+                ready.push(t.copy())
+            } else {
+                remaining.push(t.copy())
+            }
+        }
+        ready.sort_by_key(|t| t.due_ns)
+        self.tasks = remaining
+        self.executed_count += u64(ready.len())
+        return ready
+    }
+
+    pub fn pending_count(self) -> usize {
+        var n: usize = 0usize
+        for t in self.tasks {
+            if not t.cancelled {
+                n += 1usize
+            }
+        }
+        return n
+    }
+}
+
+@test
+fn test_timer_queue_executor_and_window_tabs() {
+    var tq = TimerQueue.new()
+    let id1 = tq.schedule_after(100_000_000i64, "second")
+    _ = tq.schedule_after(50_000_000i64, "first")
+    let id3 = tq.schedule_after(75_000_000i64, "cancelled")
+    tq.cancel(id3)
+    let fired = tq.advance_to(100_000_000i64)
+    assert(fired.len() == 2)
+    assert(fired[0].tag == "first")
+    assert(fired[1].id == id1)
+
+    var exec = BackgroundExecutor.new()
+    _ = exec.spawn_deferred("immediate", "a")
+    let c_id = exec.schedule_after(20_000_000i64, "drop_me", "")
+    _ = exec.schedule_after(50_000_000i64, "later", "b")
+    exec.cancel(c_id)
+    let r0 = exec.run_until_parked()
+    assert(r0.len() == 1 and r0[0].tag == "immediate")
+    assert(exec.pending_count() == 1)
+    let r1 = exec.advance_clock(60_000_000i64)
+    assert(r1.len() == 1 and r1[0].tag == "later" and r1[0].payload == "b")
+    assert(exec.executed_count == 2u64)
+
+    var tabs = SystemWindowTabs.new()
+    tabs.register(1u64, "Doc 1", "grp")
+    tabs.register(2u64, "Doc 2", "grp")
+    assert(tabs.tabs_in_group(1u64).len() == 2)
+}

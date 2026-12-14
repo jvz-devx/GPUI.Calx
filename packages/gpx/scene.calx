@@ -1,0 +1,323 @@
+/// GPU scene primitives, ordered batching, stacking layers, scene comparison, and animation patching.
+import atlas.{AtlasTextureId, AtlasTile}
+import color.{Rgba}
+import geometry.{Bounds, Corners, Edges}
+import path_builder.{BuiltPath, PathVertex}
+import style.{Background, BorderStyle}
+
+pub struct SurfaceId {
+    pub value: u64 = 0u64
+}
+
+pub struct Quad {
+    pub order: u32 = 0u32
+    pub border_style: BorderStyle = BorderStyle.Solid
+    pub bounds: Bounds = Bounds()
+    pub content_mask: Bounds = Bounds()
+    pub background: Background = Background()
+    pub border_color: Rgba = Rgba()
+    pub corner_radii: Corners = Corners()
+    pub border_widths: Edges = Edges()
+}
+
+pub struct Shadow {
+    pub order: u32 = 0u32
+    pub blur_radius: f32 = 0.0f32
+    pub bounds: Bounds = Bounds()
+    pub corner_radii: Corners = Corners()
+    pub content_mask: Bounds = Bounds()
+    pub color: Rgba = Rgba()
+}
+
+pub struct InsetShadow {
+    pub order: u32 = 0u32
+    pub blur_radius: f32 = 0.0f32
+    pub bounds: Bounds = Bounds()
+    pub corner_radii: Corners = Corners()
+    pub content_mask: Bounds = Bounds()
+    pub color: Rgba = Rgba()
+    pub hole_bounds: Bounds = Bounds()
+    pub hole_corner_radii: Corners = Corners()
+}
+
+pub struct Underline {
+    pub order: u32 = 0u32
+    pub wavy: bool = false
+    pub bounds: Bounds = Bounds()
+    pub content_mask: Bounds = Bounds()
+    pub color: Rgba = Rgba()
+    pub thickness: f32 = 1.0f32
+}
+
+pub struct MonochromeSprite {
+    pub order: u32 = 0u32
+    pub bounds: Bounds = Bounds()
+    pub content_mask: Bounds = Bounds()
+    pub color: Rgba = Rgba()
+    pub tile: AtlasTile = AtlasTile()
+}
+
+pub struct PolychromeSprite {
+    pub order: u32 = 0u32
+    pub grayscale: bool = false
+    pub opacity: f32 = 1.0f32
+    pub bounds: Bounds = Bounds()
+    pub content_mask: Bounds = Bounds()
+    pub corner_radii: Corners = Corners()
+    pub tile: AtlasTile = AtlasTile()
+}
+
+pub struct SurfaceSprite {
+    pub order: u32 = 0u32
+    pub opacity: f32 = 1.0f32
+    pub bounds: Bounds = Bounds()
+    pub content_mask: Bounds = Bounds()
+    pub corner_radii: Corners = Corners()
+    pub surface_id: SurfaceId = SurfaceId()
+    pub generation: u64 = 0u64
+}
+
+pub struct PathPrimitive {
+    pub order: u32 = 0u32
+    pub bounds: Bounds = Bounds()
+    pub content_mask: Bounds = Bounds()
+    pub background: Background = Background()
+    pub vertex_start: usize = 0
+    pub vertex_count: usize = 0
+}
+
+pub enum PrimitiveKind: i32 {
+    Shadow = 0
+    Quad = 1
+    Underline = 2
+    MonochromeSprite = 3
+    PolychromeSprite = 4
+    Surface = 5
+    Path = 6
+    InsetShadow = 7
+}
+
+pub struct PrimitiveBatch {
+    pub kind: PrimitiveKind = PrimitiveKind.Quad
+    pub start: usize = 0
+    pub count: usize = 0
+    pub texture_id: AtlasTextureId = AtlasTextureId()
+}
+
+pub struct Scene {
+    pub shadows: List<Shadow>
+    pub quads: List<Quad>
+    pub inset_shadows: List<InsetShadow>
+    pub underlines: List<Underline>
+    pub mono_sprites: List<MonochromeSprite>
+    pub poly_sprites: List<PolychromeSprite>
+    pub surfaces: List<SurfaceSprite>
+    pub paths: List<PathPrimitive>
+    pub path_vertices: List<PathVertex>
+    pub batches: List<PrimitiveBatch>
+    pub clear_color: Rgba = Rgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    next_order: u32 = 0u32
+}
+
+impl Scene {
+    pub fn new() -> Scene {
+        return Scene {
+            shadows: List<Shadow>(),
+            quads: List<Quad>(),
+            inset_shadows: List<InsetShadow>(),
+            underlines: List<Underline>(),
+            mono_sprites: List<MonochromeSprite>(),
+            poly_sprites: List<PolychromeSprite>(),
+            surfaces: List<SurfaceSprite>(),
+            paths: List<PathPrimitive>(),
+            path_vertices: List<PathVertex>(),
+            batches: List<PrimitiveBatch>(),
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.shadows.clear()
+        self.quads.clear()
+        self.inset_shadows.clear()
+        self.underlines.clear()
+        self.mono_sprites.clear()
+        self.poly_sprites.clear()
+        self.surfaces.clear()
+        self.paths.clear()
+        self.path_vertices.clear()
+        self.batches.clear()
+        self.next_order = 0u32
+    }
+
+    fn append_batch(mut self, kind: PrimitiveKind, idx: usize, tex_id: AtlasTextureId) {
+        let n = self.batches.len()
+        if n > 0 {
+            let last = self.batches[n - 1]
+            let same_tex = (kind != PrimitiveKind.MonochromeSprite and kind != PrimitiveKind.PolychromeSprite) or last.texture_id == tex_id
+            if last.kind == kind and same_tex and last.start + last.count == idx {
+                self.batches[n - 1].count += 1
+                return
+            }
+        }
+        self.batches.push(PrimitiveBatch { kind, start: idx, count: 1, texture_id: tex_id })
+    }
+
+    pub fn insert_quad(mut self, q_in: Quad) -> usize {
+        var q = q_in
+        q.order = self.next_order
+        self.next_order += 1u32
+        let idx = self.quads.len()
+        self.quads.push(q)
+        self.append_batch(PrimitiveKind.Quad, idx, AtlasTextureId())
+        return idx
+    }
+
+    pub fn insert_shadow(mut self, s_in: Shadow) -> usize {
+        var s = s_in
+        s.order = self.next_order
+        self.next_order += 1u32
+        let idx = self.shadows.len()
+        self.shadows.push(s)
+        self.append_batch(PrimitiveKind.Shadow, idx, AtlasTextureId())
+        return idx
+    }
+
+    pub fn insert_inset_shadow(mut self, s_in: InsetShadow) -> usize {
+        var s = s_in
+        s.order = self.next_order
+        self.next_order += 1u32
+        let idx = self.inset_shadows.len()
+        self.inset_shadows.push(s)
+        self.append_batch(PrimitiveKind.InsetShadow, idx, AtlasTextureId())
+        return idx
+    }
+
+    pub fn insert_underline(mut self, u_in: Underline) -> usize {
+        var u = u_in
+        u.order = self.next_order
+        self.next_order += 1u32
+        let idx = self.underlines.len()
+        self.underlines.push(u)
+        self.append_batch(PrimitiveKind.Underline, idx, AtlasTextureId())
+        return idx
+    }
+
+    pub fn insert_mono_sprite(mut self, sp_in: MonochromeSprite) -> usize {
+        var sp = sp_in
+        sp.order = self.next_order
+        self.next_order += 1u32
+        let idx = self.mono_sprites.len()
+        let tid = sp.tile.texture_id
+        self.mono_sprites.push(sp)
+        self.append_batch(PrimitiveKind.MonochromeSprite, idx, tid)
+        return idx
+    }
+
+    pub fn insert_poly_sprite(mut self, sp_in: PolychromeSprite) -> usize {
+        var sp = sp_in
+        sp.order = self.next_order
+        self.next_order += 1u32
+        let idx = self.poly_sprites.len()
+        let tid = sp.tile.texture_id
+        self.poly_sprites.push(sp)
+        self.append_batch(PrimitiveKind.PolychromeSprite, idx, tid)
+        return idx
+    }
+
+    pub fn insert_surface(mut self, sp_in: SurfaceSprite) -> usize {
+        var sp = sp_in
+        sp.order = self.next_order
+        self.next_order += 1u32
+        let idx = self.surfaces.len()
+        self.surfaces.push(sp)
+        self.append_batch(PrimitiveKind.Surface, idx, AtlasTextureId())
+        return idx
+    }
+
+    pub fn insert_path(mut self, path: BuiltPath, content_mask: Bounds, background: Background) -> usize {
+        let v_start = self.path_vertices.len()
+        for v in path.vertices {
+            self.path_vertices.push(v)
+        }
+        let v_count = path.vertices.len()
+        let order = self.next_order
+        self.next_order += 1u32
+        let idx = self.paths.len()
+        self.paths.push(PathPrimitive {
+            order,
+            bounds: path.bounds,
+            content_mask,
+            background,
+            vertex_start: v_start,
+            vertex_count: v_count,
+        })
+        self.append_batch(PrimitiveKind.Path, idx, AtlasTextureId())
+        return idx
+    }
+
+    pub fn primitive_count(self) -> usize {
+        return self.shadows.len() +
+            self.quads.len() +
+            self.inset_shadows.len() +
+            self.underlines.len() +
+            self.mono_sprites.len() +
+            self.poly_sprites.len() +
+            self.surfaces.len() +
+            self.paths.len()
+    }
+
+    /// Patches a quad's opacity/background in place without rebuilding the scene (animation fast path).
+    pub fn patch_quad_background(mut self, idx: usize, bg: Background) -> bool {
+        if idx >= self.quads.len() {
+            return false
+        }
+        self.quads[idx].background = bg
+        return true
+    }
+
+    pub fn patch_quad_bounds(mut self, idx: usize, bounds: Bounds) -> bool {
+        if idx >= self.quads.len() {
+            return false
+        }
+        self.quads[idx].bounds = bounds
+        return true
+    }
+}
+
+pub struct SceneDiff {
+    pub equal: bool
+    pub quad_diff: i64 = 0i64
+    pub shadow_diff: i64 = 0i64
+    pub sprite_diff: i64 = 0i64
+    pub batch_diff: i64 = 0i64
+}
+
+pub fn compare_scenes(a: Scene, b: Scene) -> SceneDiff {
+    let eq = a.quads == b.quads and
+        a.shadows == b.shadows and
+        a.inset_shadows == b.inset_shadows and
+        a.underlines == b.underlines and
+        a.mono_sprites == b.mono_sprites and
+        a.poly_sprites == b.poly_sprites and
+        a.surfaces == b.surfaces and
+        a.paths == b.paths and
+        a.path_vertices == b.path_vertices
+    return SceneDiff {
+        equal: eq,
+        quad_diff: i64.wrap(b.quads.len()) - i64.wrap(a.quads.len()),
+        shadow_diff: i64.wrap(b.shadows.len()) - i64.wrap(a.shadows.len()),
+        sprite_diff: (i64.wrap(b.mono_sprites.len()) + i64.wrap(b.poly_sprites.len())) - (i64.wrap(a.mono_sprites.len()) + i64.wrap(a.poly_sprites.len())),
+        batch_diff: i64.wrap(b.batches.len()) - i64.wrap(a.batches.len()),
+    }
+}
+
+@test
+fn test_scene_batching_and_comparison() {
+    var s1 = Scene.new()
+    _ = s1.insert_quad(Quad { bounds: Bounds.new(0.0f32, 0.0f32, 50.0f32, 50.0f32) })
+    _ = s1.insert_quad(Quad { bounds: Bounds.new(60.0f32, 0.0f32, 50.0f32, 50.0f32) })
+    assert(s1.batches.len() == 1)
+    assert(s1.batches[0].count == 2)
+    let s2 = s1.copy()
+    assert(compare_scenes(s1, s2).equal)
+}

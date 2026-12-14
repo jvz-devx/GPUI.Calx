@@ -1,0 +1,49 @@
+# Public API snapshot for gpx_platform_web
+
+## gpx_platform_web.calx
+pub struct WebTextSystem
+pub fn key_name_from_dom_key(dom_key: String) -> String
+pub fn keystroke_from_dom(dom_key: String, ctrl: bool, alt: bool, shift: bool, meta: bool) -> Keystroke
+pub fn modifiers_from_dom_bits(bits: i32) -> Modifiers
+pub fn mouse_button_from_dom(button: i32) -> MouseButton
+pub fn aria_role_name(role: AccessibilityRole) -> String
+pub fn export_aria_tree_json(ax: AccessibilityTree) -> String
+pub struct WebHostState
+pub fn on_resize(mut self, w: f32, h: f32, scale: f32, active: i32)
+pub fn on_frame(mut self)
+pub fn on_pointer(mut self, kind: i32, x: f32, y: f32, button: i32, buttons: i32, mods: i32, clicks: i32) -> i32
+pub fn on_wheel(mut self, x: f32, y: f32, dx: f32, dy: f32, mode: i32, mods: i32) -> i32
+pub struct WebAppSession<V: View>
+pub fn mount(view: own V, width: f32 = 800.0f32, height: f32 = 600.0f32, scale: f32 = 1.0f32, title: String = "GPUI.Calx Web", dark: bool = true) -> WebAppSession<V>
+pub fn render_frame(mut self) -> SoftwarePixels
+pub fn handle_resize(mut self, w: f32, h: f32, scale: f32, active: bool)
+pub fn handle_pointer(mut self, kind: i32, x: f32, y: f32, button: i32, buttons: i32, mod_bits: i32, clicks: i32) -> bool
+pub fn handle_wheel(mut self, x: f32, y: f32, dx: f32, dy: f32, mod_bits: i32) -> bool
+pub fn handle_key(mut self, dom_key: String, mod_bits: i32, down: bool) -> bool
+pub fn handle_ime(mut self, phase: i32, text: String) -> bool
+pub fn handle_ax_action(mut self, node_id: String, action_id: i32) -> bool
+pub fn handle_ax_action_by_index(mut self, node_idx: i32, action_id: i32) -> bool
+pub fn aria_tree_json(self) -> String
+pub struct WebMutPtr
+pub struct WebConstPtr
+pub struct WebImeState
+pub interface WebSessionOps
+pub fn mount_web_view_handle<V: View>(
+pub fn gpx_calx_web_start() -> *u8
+pub fn gpx_calx_web_destroy(handle: *u8)
+pub fn gpx_calx_web_alloc(handle: *u8, len: i32) -> *u8
+pub fn gpx_calx_web_frame(handle: *u8) -> i32
+pub fn gpx_calx_web_resize(handle: *u8, w: f32, h: f32, scale: f32, active: i32) -> i32
+pub fn gpx_calx_web_pointer(handle: *u8, kind: i32, x: f32, y: f32, button: i32, buttons: i32, mods: i32, clicks: i32) -> i32
+pub fn gpx_calx_web_wheel(handle: *u8, x: f32, y: f32, dx: f32, dy: f32, mode: i32, mods: i32) -> i32
+pub fn gpx_calx_web_key(handle: *u8, ptr: *const u8, len: i32, mods: i32, down: i32, repeat: i32) -> i32
+pub fn gpx_calx_web_ime(handle: *u8, field: i32, phase: i32, ptr: *const u8, len: i32) -> i32
+pub fn gpx_calx_web_ax_action(handle: *u8, node_idx: i32, action: i32) -> i32
+pub fn gpx_calx_web_fb_ptr(handle: *u8) -> *const u8
+pub fn gpx_calx_web_fb_width(handle: *u8) -> i32
+pub fn gpx_calx_web_fb_height(handle: *u8) -> i32
+pub fn gpx_calx_web_aria_json_ptr(handle: *u8) -> *const u8
+pub fn gpx_calx_web_aria_json_len(handle: *u8) -> i32
+pub fn gpx_calx_web_device_lost(handle: *u8) -> i32
+pub fn gpx_calx_web_ime_state(handle: *u8, out_xywh4: *f32) -> i32
+pub fn gpx_calx_web_cursor(handle: *u8) -> i32

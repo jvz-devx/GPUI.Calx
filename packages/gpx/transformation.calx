@@ -1,0 +1,141 @@
+/// 2D affine transforms and timed SVG/sprite transformations.
+import std.math
+import geometry.{IntSize, Point, Size, max_f32, min_f32}
+
+pub struct TransformationMatrix {
+    pub m11: f32 = 1.0f32
+    pub m12: f32 = 0.0f32
+    pub m21: f32 = 0.0f32
+    pub m22: f32 = 1.0f32
+    pub dx: f32 = 0.0f32
+    pub dy: f32 = 0.0f32
+}
+
+impl TransformationMatrix {
+    pub fn identity() -> TransformationMatrix {
+        return TransformationMatrix()
+    }
+
+    pub fn translation(x: f32, y: f32) -> TransformationMatrix {
+        return TransformationMatrix { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: x, dy: y }
+    }
+
+    pub fn scaling(sx: f32, sy: f32) -> TransformationMatrix {
+        return TransformationMatrix { m11: sx, m12: 0.0f32, m21: 0.0f32, m22: sy, dx: 0.0f32, dy: 0.0f32 }
+    }
+
+    pub fn rotation(radians: f32) -> TransformationMatrix {
+        let c = f32.nearest(math.cos(f64(radians)))
+        let s = f32.nearest(math.sin(f64(radians)))
+        return TransformationMatrix { m11: c, m12: -s, m21: s, m22: c, dx: 0.0f32, dy: 0.0f32 }
+    }
+
+    pub fn then(self, next: TransformationMatrix) -> TransformationMatrix {
+        return TransformationMatrix {
+            m11: next.m11 * self.m11 + next.m12 * self.m21,
+            m12: next.m11 * self.m12 + next.m12 * self.m22,
+            m21: next.m21 * self.m11 + next.m22 * self.m21,
+            m22: next.m21 * self.m12 + next.m22 * self.m22,
+            dx: next.m11 * self.dx + next.m12 * self.dy + next.dx,
+            dy: next.m21 * self.dx + next.m22 * self.dy + next.dy,
+        }
+    }
+
+    pub fn apply(self, p: Point) -> Point {
+        return Point {
+            x: self.m11 * p.x + self.m12 * p.y + self.dx,
+            y: self.m21 * p.x + self.m22 * p.y + self.dy,
+        }
+    }
+
+    pub fn inverse(self) -> TransformationMatrix? {
+        let det = self.m11 * self.m22 - self.m12 * self.m21
+        if det.abs() < 1e-12f32 {
+            return none
+        }
+        let i11 = self.m22 / det
+        let i12 = -self.m12 / det
+        let i21 = -self.m21 / det
+        let i22 = self.m11 / det
+        return some(TransformationMatrix {
+            m11: i11,
+            m12: i12,
+            m21: i21,
+            m22: i22,
+            dx: -(i11 * self.dx + i12 * self.dy),
+            dy: -(i21 * self.dx + i22 * self.dy),
+        })
+    }
+
+    pub fn unit_square_pixel_bounds(self) -> (i32, i32, IntSize) {
+        let a = self.apply(Point.new(0.0f32, 0.0f32))
+        let b = self.apply(Point.new(1.0f32, 0.0f32))
+        let c = self.apply(Point.new(0.0f32, 1.0f32))
+        let d = self.apply(Point.new(1.0f32, 1.0f32))
+        let min_x = min_f32(min_f32(a.x, b.x), min_f32(c.x, d.x))
+        let max_x = max_f32(max_f32(a.x, b.x), max_f32(c.x, d.x))
+        let min_y = min_f32(min_f32(a.y, b.y), min_f32(c.y, d.y))
+        let max_y = max_f32(max_f32(a.y, b.y), max_f32(c.y, d.y))
+        let x0 = i32.saturate((min_x + 1e-3f32).floor())
+        let y0 = i32.saturate((min_y + 1e-3f32).floor())
+        let x1 = i32.saturate((max_x - 1e-3f32).ceil())
+        let y1 = i32.saturate((max_y - 1e-3f32).ceil())
+        let w = if x1 > x0 { x1 - x0 } else { 0 }
+        let h = if y1 > y0 { y1 - y0 } else { 0 }
+        return (x0, y0, IntSize.new(w, h))
+    }
+}
+
+pub struct Transformation {
+    pub scale: Size = Size { width: 1.0f32, height: 1.0f32 }
+    pub translate: Point = Point()
+    pub rotate: f32 = 0.0f32
+    pub alpha: f32 = 1.0f32
+}
+
+impl Transformation {
+    pub fn identity() -> Transformation {
+        return Transformation()
+    }
+
+    pub fn scaled(factor: f32) -> Transformation {
+        return Transformation { scale: Size.new(factor, factor) }
+    }
+
+    pub fn scaled_xy(scale: Size) -> Transformation {
+        return Transformation { scale }
+    }
+
+    pub fn translated(offset: Point) -> Transformation {
+        return Transformation { translate: offset }
+    }
+
+    pub fn rotated(radians: f32) -> Transformation {
+        return Transformation { rotate: radians }
+    }
+
+    pub fn faded(alpha: f32) -> Transformation {
+        return Transformation { alpha }
+    }
+
+    pub fn to_matrix(self, center: Point, scale_factor: f32) -> TransformationMatrix {
+        let t0 = TransformationMatrix.translation(-center.x, -center.y)
+        let t1 = t0.then(TransformationMatrix.scaling(self.scale.width, self.scale.height))
+        let t2 = t1.then(TransformationMatrix.rotation(self.rotate))
+        return t2.then(TransformationMatrix.translation(
+            center.x + self.translate.x * scale_factor,
+            center.y + self.translate.y * scale_factor,
+        ))
+    }
+}
+
+@test
+fn test_transformation_matrix() {
+    let m = TransformationMatrix.translation(10.0f32, 20.0f32).then(TransformationMatrix.scaling(2.0f32, 3.0f32))
+    let p = m.apply(Point.new(1.0f32, 2.0f32))
+    assert(p == Point.new(22.0f32, 66.0f32))
+    let inv = m.inverse()!
+    let back = inv.apply(p)
+    assert((back.x - 1.0f32).abs() < 1e-4f32)
+    assert((back.y - 2.0f32).abs() < 1e-4f32)
+}

@@ -1,0 +1,9 @@
+[package]
+name = "gpx_components"
+version = "0.1.0"
+description = "Reusable TextEditModel, TextInput, and Grid components for GPUI.Calx"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }

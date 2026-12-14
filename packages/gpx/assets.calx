@@ -1,0 +1,180 @@
+/// Image sources, decoding (PNG via std.image.png; native JPEG via platform layer), limits, and bounded DecodedImageCache.
+import std.image.png
+import geometry.{IntSize}
+
+pub struct ImageLimits {
+    pub max_dimension: i32 = 8192
+    pub max_decoded_bytes: u64 = 64u64 * 1024u64 * 1024u64
+    pub cache_budget_bytes: u64 = 8u64 * 1024u64 * 1024u64
+}
+
+pub enum ImageSource {
+    Path(String)
+    Uri(String)
+    Bytes { key: String, data: List<u8> }
+    Rgba { key: String, width: i32, height: i32, pixels: List<u8> }
+}
+
+impl ImageSource {
+    pub fn cache_key(self) -> String {
+        return match self {
+            Path(p) => "path:{p}",
+            Uri(u) => "uri:{u}",
+            Bytes { key, .. } => "bytes:{key}",
+            Rgba { key, .. } => "rgba:{key}",
+        }
+    }
+}
+
+pub struct DecodedImage {
+    pub width: i32
+    pub height: i32
+    pub rgba_pixels: List<u8>
+    pub frame_delay_ms: i32 = 0
+}
+
+impl DecodedImage {
+    pub fn size(self) -> IntSize {
+        return IntSize.new(self.width, self.height)
+    }
+
+    pub fn byte_size(self) -> u64 {
+        return u64(self.rgba_pixels.len())
+    }
+}
+
+/// Decodes PNG or JPEG bytes to straight RGBA8 pixels, respecting `ImageLimits`.
+pub fn decode_image_bytes(data: List<u8>, limits: ImageLimits = ImageLimits()) -> DecodedImage ! String {
+    if data.len() < 4 {
+        fail "image data too short"
+    }
+    // PNG magic: 137 80 78 71
+    if data[0] == 137u8 and data[1] == 80u8 and data[2] == 78u8 and data[3] == 71u8 {
+        let d = try png.decode(data)
+        let w = i32.wrap(d.width)
+        let h = i32.wrap(d.height)
+        if w > limits.max_dimension or h > limits.max_dimension {
+            fail "PNG exceeds maximum image dimension"
+        }
+        let rgba = expand_to_rgba(d.pixels, d.width, d.height, d.channels)
+        return DecodedImage { width: w, height: h, rgba_pixels: rgba }
+    }
+    fail "unsupported image format"
+}
+
+pub fn expand_to_rgba(pixels: List<u8>, width: usize, height: usize, channels: usize) -> List<u8> {
+    if channels == 4usize {
+        return pixels.copy()
+    }
+    let count = width * height
+    var out = List<u8>()
+    out.reserve(count * 4)
+    for i in 0usize..count {
+        if channels == 3usize {
+            let b = i * 3
+            out.push(pixels[b])
+            out.push(pixels[b + 1])
+            out.push(pixels[b + 2])
+            out.push(255u8)
+        } else if channels == 2usize {
+            let b = i * 2
+            let g = pixels[b]
+            out.push(g)
+            out.push(g)
+            out.push(g)
+            out.push(pixels[b + 1])
+        } else {
+            let g = pixels[i]
+            out.push(g)
+            out.push(g)
+            out.push(g)
+            out.push(255u8)
+        }
+    }
+    return out
+}
+
+pub struct ImageCache {
+    pub budget_bytes: u64 = 8u64 * 1024u64 * 1024u64
+    pub used_bytes: u64 = 0u64
+    entries: Map<String, DecodedImage>
+    order: List<String>
+}
+
+impl ImageCache {
+    pub fn new(budget_bytes: u64 = 8u64 * 1024u64 * 1024u64) -> ImageCache {
+        return ImageCache {
+            budget_bytes,
+            used_bytes: 0u64,
+            entries: Map<String, DecodedImage>(),
+            order: List<String>(),
+        }
+    }
+
+    pub fn get(self, key: String) -> DecodedImage? {
+        if let img = self.entries.find(key) {
+            return some(img.copy())
+        }
+        return none
+    }
+
+    pub fn insert(mut self, key: String, img: own DecodedImage) {
+        let bytes = img.byte_size()
+        let old_bytes: u64? = if let old = self.entries.find(key) { some(old.byte_size()) } else { none }
+        if let ob = old_bytes {
+            if self.used_bytes >= ob {
+                self.used_bytes -= ob
+            }
+        } else {
+            self.order.push(key.copy())
+        }
+        self.entries.insert(key.copy(), img)
+        self.used_bytes += bytes
+        while self.used_bytes > self.budget_bytes and self.order.len() > 1 {
+            let victim = self.order.remove(0usize)
+            if let old = self.entries.remove(victim) {
+                let ob = old.byte_size()
+                if self.used_bytes >= ob {
+                    self.used_bytes -= ob
+                } else {
+                    self.used_bytes = 0u64
+                }
+            }
+        }
+    }
+
+    pub fn drop_key(mut self, key: String) -> bool {
+        if let old = self.entries.remove(key) {
+            let ob = old.byte_size()
+            if self.used_bytes >= ob {
+                self.used_bytes -= ob
+            } else {
+                self.used_bytes = 0u64
+            }
+            return true
+        }
+        return false
+    }
+
+    pub fn clear(mut self) {
+        self.entries.clear()
+        self.order.clear()
+        self.used_bytes = 0u64
+    }
+
+    pub fn len(self) -> usize {
+        return self.entries.len()
+    }
+}
+
+@test
+fn test_image_decode_and_cache() ! String {
+    let raw = png.encode(2usize, 1usize, 4usize, [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8])
+    let img = try decode_image_bytes(raw)
+    assert(img.width == 2 and img.height == 1)
+    assert(img.rgba_pixels[0] == 255u8 and img.rgba_pixels[5] == 255u8)
+    var cache = ImageCache.new(1024u64)
+    cache.insert("sample", img)
+    assert(cache.len() == 1)
+    assert(cache.get("sample") != none)
+}

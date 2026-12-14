@@ -1,0 +1,640 @@
+/// Texture atlas skyline bin-packer, page budget, residency, software atlas, and image tile cache.
+import geometry.{IntBounds, IntSize, max_i32, min_i32}
+
+pub enum AtlasTextureKind: u32 {
+    Monochrome = 0u32
+    Polychrome = 1u32
+}
+
+pub struct AtlasTextureId {
+    pub index: u32 = 0u32
+    pub kind: AtlasTextureKind = AtlasTextureKind.Monochrome
+}
+
+pub struct AtlasTile {
+    pub texture_id: AtlasTextureId = AtlasTextureId()
+    pub tile_id: u32 = 0u32
+    pub bounds: IntBounds = IntBounds()
+    pub padding: i32 = 0
+}
+
+pub struct AtlasKey {
+    pub namespace_id: u32 = 0u32
+    pub primary_id: u64 = 0u64
+    pub secondary_id: u64 = 0u64
+    pub subpixel_bits: u32 = 0u32
+}
+
+struct SkylineSegment {
+    x: i32
+    y: i32
+    width: i32
+}
+
+/// Skyline bottom-left rectangle packer (ports Gpx AtlasSkyline).
+pub struct AtlasSkyline {
+    pub width: i32
+    pub height: i32
+    segments: List<SkylineSegment>
+    pub used_pixels: i64 = 0i64
+}
+
+impl AtlasSkyline {
+    pub fn new(width: i32, height: i32) -> AtlasSkyline {
+        var segs = List<SkylineSegment>()
+        segs.push(SkylineSegment { x: 0, y: 0, width })
+        return AtlasSkyline { width, height, segments: segs, used_pixels: 0i64 }
+    }
+
+    pub fn reset(mut self) {
+        self.segments.clear()
+        self.segments.push(SkylineSegment { x: 0, y: 0, width: self.width })
+        self.used_pixels = 0i64
+    }
+
+    fn fits_at(self, idx: usize, w: i32, h: i32) -> i32? {
+        let x = self.segments[idx].x
+        if x + w > self.width {
+            return none
+        }
+        var width_left = w
+        var i = idx
+        var y = self.segments[idx].y
+        while width_left > 0 {
+            if i >= self.segments.len() {
+                return none
+            }
+            if self.segments[i].y > y {
+                y = self.segments[i].y
+            }
+            if y + h > self.height {
+                return none
+            }
+            width_left -= self.segments[i].width
+            i += 1
+        }
+        return some(y)
+    }
+
+    pub fn allocate(mut self, w: i32, h: i32) -> IntBounds? {
+        if w <= 0 or h <= 0 or w > self.width or h > self.height {
+            return none
+        }
+        var best_y = self.height + 1
+        var best_w = self.width + 1
+        var best_idx: usize? = none
+        for i in 0usize..self.segments.len() {
+            if let y = self.fits_at(i, w, h) {
+                let seg_w = self.segments[i].width
+                if y + h < best_y or (y + h == best_y and seg_w < best_w) {
+                    best_y = y + h
+                    best_w = seg_w
+                    best_idx = some(i)
+                }
+            }
+        }
+        let chosen = best_idx else {
+            return none
+        }
+        let rect_x = self.segments[chosen].x
+        let rect_y = best_y - h
+
+        // Insert new skyline segment and trim/merge overlapped segments.
+        let new_seg = SkylineSegment { x: rect_x, y: rect_y + h, width: w }
+        self.segments.insert(chosen, new_seg)
+
+        let i = chosen + 1
+        while i < self.segments.len() {
+            let prev_end = self.segments[i - 1].x + self.segments[i - 1].width
+            if self.segments[i].x < prev_end {
+                let shrink = prev_end - self.segments[i].x
+                self.segments[i].x += shrink
+                self.segments[i].width -= shrink
+                if self.segments[i].width <= 0 {
+                    _ = self.segments.remove(i)
+                    continue
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+
+        // Merge adjacent segments with identical height.
+        var m: usize = 0
+        while m + 1 < self.segments.len() {
+            if self.segments[m].y == self.segments[m + 1].y {
+                self.segments[m].width += self.segments[m + 1].width
+                _ = self.segments.remove(m + 1)
+            } else {
+                m += 1
+            }
+        }
+
+        self.used_pixels += i64(w) * i64(h)
+        return some(IntBounds.new(rect_x, rect_y, w, h))
+    }
+
+    pub fn utilization(self) -> f32 {
+        let total = i64(self.width) * i64(self.height)
+        if total <= 0 {
+            return 0.0f32
+        }
+        return f32.nearest(f64.nearest(self.used_pixels) / f64.nearest(total))
+    }
+}
+
+pub struct AtlasPageBudget {
+    pub max_pages: usize = 16
+    pub page_size: i32 = 1024
+    pub max_bytes: u64 = 64u64 * 1024u64 * 1024u64
+}
+
+pub struct AtlasPage {
+    pub id: AtlasTextureId
+    pub width: i32
+    pub height: i32
+    pub bytes_per_pixel: i32
+    pub skyline: AtlasSkyline
+    pub pixels: List<u8>
+    pub last_used_frame: u64 = 0u64
+    pub dirty_generation: u64 = 1u64
+    pub dirty_tiles: List<IntBounds>
+}
+
+impl AtlasPage {
+    pub fn new(index: u32, kind: AtlasTextureKind, size: i32) -> AtlasPage {
+        let bpp = if kind == AtlasTextureKind.Monochrome { 1 } else { 4 }
+        let total = usize.wrap(size * size * bpp)
+        var px = List<u8>()
+        px.reserve(total)
+        for _i in 0usize..total {
+            px.push(0u8)
+        }
+        return AtlasPage {
+            id: AtlasTextureId { index, kind },
+            width: size,
+            height: size,
+            bytes_per_pixel: bpp,
+            skyline: AtlasSkyline.new(size, size),
+            pixels: px,
+            last_used_frame: 0u64,
+            dirty_generation: 1u64,
+            dirty_tiles: List<IntBounds>(),
+        }
+    }
+
+    pub fn upload(mut self, rect: IntBounds, src: List<u8>) {
+        let bpp = self.bytes_per_pixel
+        let row_bytes = rect.width * bpp
+        for row in 0..rect.height {
+            let dst_base = ((rect.y + row) * self.width + rect.x) * bpp
+            let src_base = row * row_bytes
+            for col in 0..row_bytes {
+                let s_idx = usize.wrap(src_base + col)
+                let d_idx = usize.wrap(dst_base + col)
+                if s_idx < src.len() and d_idx < self.pixels.len() {
+                    self.pixels[d_idx] = src[s_idx]
+                }
+            }
+        }
+        self.dirty_tiles.push(rect)
+        self.dirty_generation += 1u64
+    }
+
+    pub fn clear_dirty_tiles(mut self) {
+        self.dirty_tiles.clear()
+    }
+
+    /// Resets this page in-place while preserving `self.id.index` so surviving pages never shift indices.
+    pub fn reset_in_place(mut self, frame_number: u64) {
+        self.skyline = AtlasSkyline.new(self.width, self.height)
+        for i in 0usize..self.pixels.len() {
+            self.pixels[i] = 0u8
+        }
+        self.dirty_tiles.clear()
+        self.dirty_tiles.push(IntBounds.new(0, 0, self.width, self.height))
+        self.dirty_generation += 1u64
+        self.last_used_frame = frame_number
+    }
+}
+
+/// CPU-backed texture atlas storing both R8 monochrome glyph tiles and RGBA8/BGRA8 polychrome image/emoji tiles.
+pub struct SoftwareAtlas {
+    pub page_size: i32 = 1024
+    pub next_tile_id: u32 = 1u32
+    pub frame_number: u64 = 0u64
+    pub mono_pages: List<AtlasPage>
+    pub poly_pages: List<AtlasPage>
+    entries: Map<AtlasKey, AtlasTile>
+    pub budget: AtlasPageBudget = AtlasPageBudget()
+    pub recycle_generation: u64 = 0u64
+}
+
+impl SoftwareAtlas {
+    pub fn new(page_size: i32 = 1024) -> SoftwareAtlas {
+        return SoftwareAtlas {
+            page_size,
+            next_tile_id: 1u32,
+            frame_number: 0u64,
+            mono_pages: List<AtlasPage>(),
+            poly_pages: List<AtlasPage>(),
+            entries: Map<AtlasKey, AtlasTile>(),
+            budget: AtlasPageBudget { page_size },
+        }
+    }
+
+    pub fn begin_frame(mut self) {
+        self.frame_number += 1u64
+    }
+
+    pub fn get(self, key: AtlasKey) -> AtlasTile? {
+        return self.entries.get(key)
+    }
+
+    /// Looks up `key` and refreshes its page's LRU `last_used_frame` timestamp on hit.
+    pub fn touch(mut self, key: AtlasKey) -> AtlasTile? {
+        let existing = self.entries.get(key) else { return none }
+        let idx = usize(existing.texture_id.index)
+        if existing.texture_id.kind == AtlasTextureKind.Monochrome {
+            if idx < self.mono_pages.len() {
+                self.mono_pages[idx].last_used_frame = self.frame_number
+            }
+        } else if idx < self.poly_pages.len() {
+            self.poly_pages[idx].last_used_frame = self.frame_number
+        }
+        return some(existing)
+    }
+
+    /// Refreshes the LRU timestamp of a texture page directly (e.g. during cached-scene replay).
+    pub fn touch_texture(mut self, tex_id: AtlasTextureId) {
+        let idx = usize(tex_id.index)
+        if tex_id.kind == AtlasTextureKind.Monochrome {
+            if idx < self.mono_pages.len() {
+                self.mono_pages[idx].last_used_frame = self.frame_number
+            }
+        } else if idx < self.poly_pages.len() {
+            self.poly_pages[idx].last_used_frame = self.frame_number
+        }
+    }
+
+    fn drop_entries_for_texture(mut self, tex_id: AtlasTextureId) {
+        self.recycle_generation += 1u64
+        var drop_keys = List<AtlasKey>()
+        for (k, v) in self.entries {
+            if v.texture_id == tex_id {
+                drop_keys.push(k)
+            }
+        }
+        for dk in drop_keys {
+            _ = self.entries.remove(dk)
+        }
+    }
+
+    pub fn get_or_insert(mut self, key: AtlasKey, kind: AtlasTextureKind, size: IntSize, pixels: List<u8>) -> AtlasTile? {
+        if let existing = self.touch(key) {
+            return some(existing)
+        }
+        if size.width <= 0 or size.height <= 0 {
+            return none
+        }
+        let pad = 1
+        let alloc_w = size.width + pad * 2
+        let alloc_h = size.height + pad * 2
+        let page_dim = max_i32(self.page_size, max_i32(alloc_w, alloc_h))
+        let bpp = if kind == AtlasTextureKind.Monochrome { 1 } else { 4 }
+        let new_page_bytes = usize.wrap(page_dim * page_dim * bpp)
+        let max_p = self.budget.max_pages
+        let max_b = usize.wrap(self.budget.max_bytes)
+
+        var tile: AtlasTile? = none
+        if kind == AtlasTextureKind.Monochrome {
+            for p in mut self.mono_pages {
+                if let rect = p.skyline.allocate(alloc_w, alloc_h) {
+                    let inner = IntBounds.new(rect.x + pad, rect.y + pad, size.width, size.height)
+                    p.upload(inner, pixels)
+                    p.last_used_frame = self.frame_number
+                    let tid = self.next_tile_id
+                    self.next_tile_id += 1u32
+                    tile = some(AtlasTile { texture_id: p.id, tile_id: tid, bounds: inner, padding: pad })
+                    break
+                }
+            }
+            if tile == none {
+                let over_budget = (self.mono_pages.len() + self.poly_pages.len() >= max_p or self.total_bytes() + new_page_bytes > max_b) and self.mono_pages.len() > 0usize
+                if over_budget {
+                    // Recycle the least-recently-used monochrome page in-place so page indices never shift!
+                    var evict_idx: usize = 0usize
+                    var found_evict = false
+                    var oldest = 0xFFFFFFFFFFFFFFFFu64
+                    for i in 0usize..self.mono_pages.len() {
+                        if self.mono_pages[i].last_used_frame < oldest and self.mono_pages[i].width >= alloc_w and self.mono_pages[i].height >= alloc_h {
+                            oldest = self.mono_pages[i].last_used_frame
+                            evict_idx = i
+                            found_evict = true
+                        }
+                    }
+                    if found_evict {
+                        let evicted_id = self.mono_pages[evict_idx].id
+                        self.drop_entries_for_texture(evicted_id)
+                        self.mono_pages[evict_idx].reset_in_place(self.frame_number)
+                        if let rect = self.mono_pages[evict_idx].skyline.allocate(alloc_w, alloc_h) {
+                            let inner = IntBounds.new(rect.x + pad, rect.y + pad, size.width, size.height)
+                            self.mono_pages[evict_idx].upload(inner, pixels)
+                            let tid = self.next_tile_id
+                            self.next_tile_id += 1u32
+                            tile = some(AtlasTile { texture_id: evicted_id, tile_id: tid, bounds: inner, padding: pad })
+                        }
+                    }
+                } else {
+                    let idx = u32.wrap(self.mono_pages.len())
+                    var page = AtlasPage.new(idx, kind, page_dim)
+                    if let rect = page.skyline.allocate(alloc_w, alloc_h) {
+                        let inner = IntBounds.new(rect.x + pad, rect.y + pad, size.width, size.height)
+                        page.upload(inner, pixels)
+                        page.last_used_frame = self.frame_number
+                        let tid = self.next_tile_id
+                        self.next_tile_id += 1u32
+                        tile = some(AtlasTile { texture_id: page.id, tile_id: tid, bounds: inner, padding: pad })
+                    }
+                    self.mono_pages.push(page)
+                }
+            }
+        } else {
+            for p in mut self.poly_pages {
+                if let rect = p.skyline.allocate(alloc_w, alloc_h) {
+                    let inner = IntBounds.new(rect.x + pad, rect.y + pad, size.width, size.height)
+                    p.upload(inner, pixels)
+                    p.last_used_frame = self.frame_number
+                    let tid = self.next_tile_id
+                    self.next_tile_id += 1u32
+                    tile = some(AtlasTile { texture_id: p.id, tile_id: tid, bounds: inner, padding: pad })
+                    break
+                }
+            }
+            if tile == none {
+                let over_budget = (self.mono_pages.len() + self.poly_pages.len() >= max_p or self.total_bytes() + new_page_bytes > max_b) and self.poly_pages.len() > 0usize
+                if over_budget {
+                    var evict_idx: usize = 0usize
+                    var found_evict = false
+                    var oldest = 0xFFFFFFFFFFFFFFFFu64
+                    for i in 0usize..self.poly_pages.len() {
+                        if self.poly_pages[i].last_used_frame < oldest and self.poly_pages[i].width >= alloc_w and self.poly_pages[i].height >= alloc_h {
+                            oldest = self.poly_pages[i].last_used_frame
+                            evict_idx = i
+                            found_evict = true
+                        }
+                    }
+                    if found_evict {
+                        let evicted_id = self.poly_pages[evict_idx].id
+                        self.drop_entries_for_texture(evicted_id)
+                        self.poly_pages[evict_idx].reset_in_place(self.frame_number)
+                        if let rect = self.poly_pages[evict_idx].skyline.allocate(alloc_w, alloc_h) {
+                            let inner = IntBounds.new(rect.x + pad, rect.y + pad, size.width, size.height)
+                            self.poly_pages[evict_idx].upload(inner, pixels)
+                            let tid = self.next_tile_id
+                            self.next_tile_id += 1u32
+                            tile = some(AtlasTile { texture_id: evicted_id, tile_id: tid, bounds: inner, padding: pad })
+                        }
+                    }
+                } else {
+                    let idx = u32.wrap(self.poly_pages.len())
+                    var page = AtlasPage.new(idx, kind, page_dim)
+                    if let rect = page.skyline.allocate(alloc_w, alloc_h) {
+                        let inner = IntBounds.new(rect.x + pad, rect.y + pad, size.width, size.height)
+                        page.upload(inner, pixels)
+                        page.last_used_frame = self.frame_number
+                        let tid = self.next_tile_id
+                        self.next_tile_id += 1u32
+                        tile = some(AtlasTile { texture_id: page.id, tile_id: tid, bounds: inner, padding: pad })
+                    }
+                    self.poly_pages.push(page)
+                }
+            }
+        }
+
+        if let t = tile {
+            self.entries.insert(key, t)
+        }
+        return tile
+    }
+
+    pub fn total_bytes(self) -> usize {
+        var total: usize = 0usize
+        for p in self.mono_pages { total += p.pixels.len() }
+        for p in self.poly_pages { total += p.pixels.len() }
+        return total
+    }
+
+    /// Resets the least-recently-used atlas page in-place (preserving all surviving texture indices).
+    pub fn enforce_budget(mut self) {
+        let max_p = self.budget.max_pages
+        let max_b = usize.wrap(self.budget.max_bytes)
+        if self.mono_pages.len() + self.poly_pages.len() <= max_p and self.total_bytes() <= max_b {
+            return
+        }
+        var evict_mono = true
+        var evict_idx: usize = 0usize
+        var oldest = 0xFFFFFFFFFFFFFFFFu64
+        for i in 0usize..self.mono_pages.len() {
+            if self.mono_pages[i].last_used_frame < oldest {
+                oldest = self.mono_pages[i].last_used_frame
+                evict_mono = true
+                evict_idx = i
+            }
+        }
+        for i in 0usize..self.poly_pages.len() {
+            if self.poly_pages[i].last_used_frame < oldest {
+                oldest = self.poly_pages[i].last_used_frame
+                evict_mono = false
+                evict_idx = i
+            }
+        }
+        if evict_mono and evict_idx < self.mono_pages.len() {
+            let tid = self.mono_pages[evict_idx].id
+            self.drop_entries_for_texture(tid)
+            self.mono_pages[evict_idx].reset_in_place(self.frame_number)
+        } else if not evict_mono and evict_idx < self.poly_pages.len() {
+            let tid = self.poly_pages[evict_idx].id
+            self.drop_entries_for_texture(tid)
+            self.poly_pages[evict_idx].reset_in_place(self.frame_number)
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.recycle_generation += 1u64
+        self.mono_pages.clear()
+        self.poly_pages.clear()
+        self.entries.clear()
+    }
+
+    pub fn tile_count(self) -> usize {
+        return self.entries.len()
+    }
+
+    pub fn sample_mono(self, tex_index: u32, x: i32, y: i32) -> u8 {
+        let idx = usize(tex_index)
+        if idx >= self.mono_pages.len() {
+            return 0u8
+        }
+        let w = self.mono_pages[idx].width
+        let h = self.mono_pages[idx].height
+        if x < 0 or y < 0 or x >= w or y >= h {
+            return 0u8
+        }
+        return self.mono_pages[idx].pixels[usize.wrap(y * w + x)]
+    }
+
+    pub fn sample_poly(self, tex_index: u32, x: i32, y: i32) -> [u8; 4] {
+        let idx = usize(tex_index)
+        if idx >= self.poly_pages.len() {
+            return [0u8, 0u8, 0u8, 0u8]
+        }
+        let w = self.poly_pages[idx].width
+        let h = self.poly_pages[idx].height
+        if x < 0 or y < 0 or x >= w or y >= h {
+            return [0u8, 0u8, 0u8, 0u8]
+        }
+        let base = usize.wrap((y * w + x) * 4)
+        return [
+            self.poly_pages[idx].pixels[base],
+            self.poly_pages[idx].pixels[base + 1],
+            self.poly_pages[idx].pixels[base + 2],
+            self.poly_pages[idx].pixels[base + 3],
+        ]
+    }
+}
+
+/// Bounded LRU tile cache for decoded image tiles.
+pub struct ImageTileCache {
+    pub budget_bytes: u64 = 64u64 * 1024u64 * 1024u64
+    pub used_bytes: u64 = 0u64
+    tiles: Map<u64, (AtlasTile, u64, u64)>
+    tick: u64 = 0u64
+}
+
+impl ImageTileCache {
+    pub fn new(budget_bytes: u64 = 64u64 * 1024u64 * 1024u64) -> ImageTileCache {
+        return ImageTileCache {
+            budget_bytes,
+            used_bytes: 0u64,
+            tiles: Map<u64, (AtlasTile, u64, u64)>(),
+            tick: 0u64,
+        }
+    }
+
+    pub fn get(mut self, key: u64) -> AtlasTile? {
+        if let entry = self.tiles.get(key) {
+            self.tick += 1u64
+            let (tile, bytes, _last) = entry
+            self.tiles.insert(key, (tile, bytes, self.tick))
+            return some(tile)
+        }
+        return none
+    }
+
+    pub fn put(mut self, key: u64, tile: AtlasTile, byte_size: u64) {
+        self.tick += 1u64
+        if let old = self.tiles.get(key) {
+            let (_t, old_bytes, _l) = old
+            if self.used_bytes >= old_bytes {
+                self.used_bytes -= old_bytes
+            }
+        }
+        self.tiles.insert(key, (tile, byte_size, self.tick))
+        self.used_bytes += byte_size
+        self.evict_if_needed()
+    }
+
+    fn evict_if_needed(mut self) {
+        while self.used_bytes > self.budget_bytes and self.tiles.len() > 1 {
+            var oldest_key: u64? = none
+            var oldest_tick: u64 = 0xFFFFFFFFFFFFFFFFu64
+            var oldest_bytes: u64 = 0u64
+            for (k, entry) in self.tiles {
+                let (_t, b, last) = entry
+                if last < oldest_tick {
+                    oldest_tick = last
+                    oldest_key = some(k)
+                    oldest_bytes = b
+                }
+            }
+            if let victim = oldest_key {
+                _ = self.tiles.remove(victim)
+                if self.used_bytes >= oldest_bytes {
+                    self.used_bytes -= oldest_bytes
+                } else {
+                    self.used_bytes = 0u64
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.tiles.clear()
+        self.used_bytes = 0u64
+    }
+
+    pub fn len(self) -> usize {
+        return self.tiles.len()
+    }
+}
+
+@test
+fn test_atlas_skyline_and_software_atlas() {
+    var sky = AtlasSkyline.new(128, 128)
+    let r1 = sky.allocate(64, 32)!
+    let r2 = sky.allocate(64, 32)!
+    assert(r1 == IntBounds.new(0, 0, 64, 32))
+    assert(r2 == IntBounds.new(64, 0, 64, 32))
+    let r3 = sky.allocate(100, 32)!
+    assert(r3.y == 32)
+    assert(min_i32(r1.width, r2.width) == 64)
+
+    var atlas = SoftwareAtlas.new(64)
+    let px: List<u8> = [255u8, 128u8, 64u8, 255u8]
+    let k = AtlasKey { namespace_id: 1u32, primary_id: 42u64 }
+    let tile = atlas.get_or_insert(k, AtlasTextureKind.Monochrome, IntSize.new(2, 2), px)!
+    assert(atlas.sample_mono(tile.texture_id.index, tile.bounds.x, tile.bounds.y) == 255u8)
+    assert(atlas.sample_mono(tile.texture_id.index, tile.bounds.x + 1, tile.bounds.y) == 128u8)
+
+    // LRU in-place recycling: when page 0 is recycled under max_pages=2, page 1's tile index & pixels MUST survive!
+    var bounded = SoftwareAtlas.new(16)
+    bounded.budget.max_pages = 2usize
+    var p1 = List<u8>()
+    var p2 = List<u8>()
+    var p3 = List<u8>()
+    for _i in 0usize..(12usize * 12usize) {
+        p1.push(11u8)
+        p2.push(77u8)
+        p3.push(222u8)
+    }
+    bounded.begin_frame()
+    let k1 = AtlasKey { namespace_id: 1u32, primary_id: 1u64 }
+    let t1 = bounded.get_or_insert(k1, AtlasTextureKind.Monochrome, IntSize.new(12, 12), p1)!
+    assert(t1.texture_id.index == 0u32)
+    bounded.begin_frame()
+    let k2 = AtlasKey { namespace_id: 1u32, primary_id: 2u64 }
+    let t2 = bounded.get_or_insert(k2, AtlasTextureKind.Monochrome, IntSize.new(12, 12), p2)!
+    assert(t2.texture_id.index == 1u32)
+    // Touch k1 on frame 3 -> page 0 becomes MOST-recently-used, so page 1 (k2) MUST be evicted on frame 4 (true LRU, not FIFO)!
+    bounded.begin_frame()
+    assert(bounded.touch(k1) != none)
+    bounded.begin_frame()
+    let k3 = AtlasKey { namespace_id: 1u32, primary_id: 3u64 }
+    let t3 = bounded.get_or_insert(k3, AtlasTextureKind.Monochrome, IntSize.new(12, 12), p3)!
+    assert(bounded.mono_pages.len() == 2usize)
+    assert(t3.texture_id.index == 1u32)
+    assert(bounded.get(k1) != none)
+    assert(bounded.get(k2) == none)
+    assert(bounded.sample_mono(t1.texture_id.index, t1.bounds.x, t1.bounds.y) == 11u8)
+    assert(bounded.sample_mono(t3.texture_id.index, t3.bounds.x, t3.bounds.y) == 222u8)
+    // Oversized tile under budget MUST NOT destructively wipe existing pages!
+    var huge = List<u8>()
+    for _i in 0usize..(32usize * 32usize) { huge.push(99u8) }
+    assert(bounded.get_or_insert(AtlasKey { namespace_id: 1u32, primary_id: 99u64 }, AtlasTextureKind.Monochrome, IntSize.new(32, 32), huge) == none)
+    assert(bounded.get(k1) != none and bounded.sample_mono(t1.texture_id.index, t1.bounds.x, t1.bounds.y) == 11u8)
+}

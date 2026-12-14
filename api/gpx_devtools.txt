@@ -1,0 +1,7 @@
+# Public API snapshot for gpx_devtools
+
+## gpx_devtools.calx
+pub struct InspectorNode
+pub struct InspectorSnapshot
+pub fn capture_inspector_snapshot(win: Window) -> InspectorSnapshot
+pub fn render_inspector_panel(snap: InspectorSnapshot, theme: KitTheme) -> Element

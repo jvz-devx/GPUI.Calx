@@ -1,0 +1,742 @@
+/// GPUI.Calx element tree, ElementId, ScrollHandle, Interactivity, and fluent Tailwind-like builder API.
+import accessibility.{AccessibilityRole}
+import assets.{ImageSource}
+import color.{Rgba}
+import focus.{FocusHandle}
+import geometry.{Bounds, Point, Size, clamp_f32, max_f32}
+import grid.{GridPlacement, GridTrack, Length, parse_grid_template}
+import keymap.{KeyContext, Modifiers}
+import path_builder.{BuiltPath}
+import scene.{SurfaceId}
+import style.{AlignItems, Background, BorderStyle, BoxShadow, CursorStyle, DisplayMode, FlexDirection, FlexWrap, JustifyContent, ObjectFit, Overflow, Position, StyleRefinement, Visibility}
+import text_style.{FontStyle, HighlightRange, StyledText, TextAlign, TextOverflow, WhiteSpace}
+import transformation.{Transformation}
+
+pub enum ElementId {
+    Name(String)
+    Indexed { name: String, index: usize }
+    Integer(u64)
+}
+
+impl ElementId {
+    pub fn name(s: String) -> ElementId {
+        return ElementId.Name(s.copy())
+    }
+
+    pub fn indexed(s: String, index: usize) -> ElementId {
+        return ElementId.Indexed { name: s.copy(), index }
+    }
+
+    pub fn to_key(self) -> String {
+        return match self {
+            Name(s) => s.copy(),
+            Indexed { name, index } => "{name}#{index}",
+            Integer(n) => "id:{n}",
+        }
+    }
+}
+
+pub enum ScrollStrategy: u8 {
+    Top = 0
+    Center = 1
+    Bottom = 2
+    Nearest = 3
+}
+
+pub struct ScrollHandle {
+    pub offset: Point = Point()
+    pub max_offset: Point = Point()
+    pub viewport: Size = Size()
+    pub content: Size = Size()
+    pub pending_scroll_item: (usize, ScrollStrategy)? = none
+}
+
+impl ScrollHandle {
+    pub fn new() -> ScrollHandle {
+        return ScrollHandle()
+    }
+
+    pub fn set_offset(mut self, next: Point) {
+        self.offset = Point.new(
+            clamp_f32(next.x, 0.0f32, max_f32(0.0f32, self.max_offset.x)),
+            clamp_f32(next.y, 0.0f32, max_f32(0.0f32, self.max_offset.y)),
+        )
+    }
+
+    pub fn scroll_by(mut self, dx: f32, dy: f32) {
+        let next = Point.new(self.offset.x + dx, self.offset.y + dy)
+        self.set_offset(next)
+    }
+
+    pub fn scroll_to_item(mut self, index: usize, strategy: ScrollStrategy = ScrollStrategy.Nearest) {
+        self.pending_scroll_item = some((index, strategy))
+    }
+
+    pub fn sync_metrics(mut self, viewport: Size, content: Size) {
+        self.viewport = viewport
+        self.content = content
+        self.max_offset = Point.new(
+            max_f32(0.0f32, content.width - viewport.width),
+            max_f32(0.0f32, content.height - viewport.height),
+        )
+        let cur = self.offset
+        self.set_offset(cur)
+    }
+}
+
+/// Interactive event command emitted by an element when clicked, focused, hovered, scrolled, or triggered by an action.
+pub struct UiCommand {
+    pub kind: String
+    pub target_id: String
+    pub action_name: String
+    pub payload: String
+    pub position: Point = Point()
+    pub delta: Point = Point()
+    pub modifiers: Modifiers = Modifiers()
+    pub pressed: bool = false
+}
+
+impl UiCommand {
+    pub fn is_action(self, name: String) -> bool {
+        return self.action_name == name
+    }
+
+    pub fn is_target(self, id: String) -> bool {
+        return self.target_id == id
+    }
+
+    pub fn is_click(self) -> bool {
+        return self.kind == "click"
+    }
+
+    pub fn payload_usize(self) -> usize? {
+        let s = self.payload.trim()
+        if s.len() == 0 {
+            return none
+        }
+        var acc: usize = 0usize
+        for i in 0usize..s.len() {
+            let b = s.byte_at(i)
+            if b < 48u8 or b > 57u8 {
+                return none
+            }
+            acc = acc * 10usize + usize(b - 48u8)
+        }
+        return some(acc)
+    }
+
+    pub fn payload_i32(self) -> i32? {
+        let s = self.payload.trim()
+        if s.len() == 0 {
+            return none
+        }
+        var neg = false
+        var start: usize = 0usize
+        if s.byte_at(0) == 45u8 {
+            neg = true
+            start = 1usize
+        }
+        if start >= s.len() {
+            return none
+        }
+        var acc: i32 = 0
+        for i in start..s.len() {
+            let b = s.byte_at(i)
+            if b < 48u8 or b > 57u8 {
+                return none
+            }
+            acc = acc * 10 + i32(b - 48u8)
+        }
+        return some(if neg { -acc } else { acc })
+    }
+}
+
+pub struct ActionBinding {
+    pub action_name: String
+    pub command_tag: String
+    pub payload: String
+}
+
+pub struct CanvasDrawOp {
+    pub path: BuiltPath
+    pub background: Background
+}
+
+pub const STATE_STYLE_HOVER: u8 = 0u8
+pub const STATE_STYLE_ACTIVE: u8 = 1u8
+pub const STATE_STYLE_FOCUS_VISIBLE: u8 = 2u8
+
+pub struct StateStyle {
+    pub kind: u8
+    pub style: StyleRefinement
+}
+
+pub struct ElementPropsExtra {
+    pub test_id: String? = none
+    pub aria_label: String? = none
+    pub aria_help: String? = none
+    pub aria_value: String? = none
+    pub aria_placeholder: String? = none
+    pub aria_shortcut: String? = none
+    pub aria_disabled: bool = false
+    pub aria_checked: bool? = none
+    pub aria_selected: bool? = none
+    pub aria_expanded: bool? = none
+    pub aria_secure: bool = false
+    pub aria_secure_len: i32 = 0
+    pub aria_numeric: f64? = none
+    pub aria_min: f64? = none
+    pub aria_max: f64? = none
+    pub aria_level: i32 = -1
+    pub aria_pos_in_set: i32 = -1
+    pub aria_set_size: i32 = -1
+    pub aria_row_index: i32 = -1
+    pub aria_col_index: i32 = -1
+    pub aria_row_count: i32 = -1
+    pub aria_col_count: i32 = -1
+    pub key_context: KeyContext? = none
+    pub focus_handle: FocusHandle? = none
+    pub tab_index: i32? = none
+    pub on_mouse_down_tag: String? = none
+    pub on_mouse_move_tag: String? = none
+    pub on_scroll_tag: String? = none
+    pub actions: List<ActionBinding>
+    pub tooltip: String? = none
+    pub is_deferred: bool = false
+    pub deferred_priority: i32 = 0
+    pub block_mouse: bool = false
+    pub anchor_position: Point? = none
+    pub view_cache_key: String? = none
+    pub view_cache_version: u64 = 0u64
+    pub caret_measure_prefix: String? = none
+    pub aria_selection_start: i32 = -1
+    pub aria_selection_end: i32 = -1
+    pub aria_caret_prefix: String? = none
+    pub aria_caret_y: f32 = 0.0f32
+}
+
+impl ElementPropsExtra {
+    pub fn empty() -> ElementPropsExtra {
+        return ElementPropsExtra { actions: List<ActionBinding>() }
+    }
+}
+
+pub struct ElementProps {
+    pub element_id: ElementId? = none
+    pub role: AccessibilityRole? = none
+    pub on_click_tag: String? = none
+    pub on_click_payload: String
+    pub scroll_offset: Point = Point()
+    pub style_warnings: List<String>
+    pub state_styles: List<StateStyle>
+    pub extra: List<ElementPropsExtra>
+}
+
+impl ElementProps {
+    pub fn empty() -> ElementProps {
+        return ElementProps {
+            on_click_payload: String(),
+            style_warnings: List<String>(),
+            state_styles: List<StateStyle>(),
+            extra: List<ElementPropsExtra>(),
+        }
+    }
+
+    fn ensure_extra(mut self) {
+        if self.extra.len() == 0 {
+            self.extra.push(ElementPropsExtra.empty())
+        }
+    }
+
+    fn set_state_style(mut self, kind: u8, r: own StyleRefinement) {
+        for i in 0usize..self.state_styles.len() {
+            if self.state_styles[i].kind == kind {
+                self.state_styles[i].style = r
+                return
+            }
+        }
+        self.state_styles.push(StateStyle { kind, style: r })
+    }
+}
+
+pub enum ElementKind {
+    Div
+    Text(String)
+    StyledText { text: String, highlights: List<HighlightRange> }
+    Img { source: ImageSource, object_fit: ObjectFit, grayscale: bool }
+    Svg { key: String, bytes: List<u8>, transform: Transformation }
+    Canvas { ops: List<CanvasDrawOp> }
+    Surface { surface_id: SurfaceId, generation: u64, opacity: f32 }
+    UniformList { item_count: usize, item_height: f32, scroll_offset_y: f32 }
+    VariableList { item_count: usize, estimated_item_height: f32, scroll_offset_y: f32 }
+}
+
+/// Retained UI tree node with GPUI-style fluent builders.
+pub struct Element {
+    pub kind: ElementKind
+    pub style_box: List<StyleRefinement>
+    pub props: ElementProps
+    pub children: List<Element>
+}
+
+impl Element {
+    fn ensure_style(mut self) {
+        if self.style_box.len() == 0 {
+            self.style_box.push(StyleRefinement.empty())
+        }
+    }
+
+    pub fn div() -> Element {
+        return Element {
+            kind: ElementKind.Div,
+            style_box: List<StyleRefinement>(),
+            props: ElementProps.empty(),
+            children: List<Element>(),
+        }
+    }
+
+    pub fn text(content: String) -> Element {
+        return Element {
+            kind: ElementKind.Text(content.copy()),
+            style_box: List<StyleRefinement>(),
+            props: ElementProps.empty(),
+            children: List<Element>(),
+        }
+    }
+
+    pub fn styled_text(st: own StyledText) -> Element {
+        return Element {
+            kind: ElementKind.StyledText { text: st.text, highlights: st.highlights },
+            style_box: List<StyleRefinement>(),
+            props: ElementProps.empty(),
+            children: List<Element>(),
+        }
+    }
+
+    pub fn img(source: own ImageSource, object_fit: ObjectFit = ObjectFit.Contain, grayscale: bool = false) -> Element {
+        return Element {
+            kind: ElementKind.Img { source, object_fit, grayscale },
+            style_box: List<StyleRefinement>(),
+            props: ElementProps.empty(),
+            children: List<Element>(),
+        }
+    }
+
+    pub fn svg(key: String, bytes: own List<u8>, transform: Transformation = Transformation()) -> Element {
+        return Element {
+            kind: ElementKind.Svg { key: key.copy(), bytes, transform },
+            style_box: List<StyleRefinement>(),
+            props: ElementProps.empty(),
+            children: List<Element>(),
+        }
+    }
+
+    pub fn canvas(ops: own List<CanvasDrawOp>) -> Element {
+        return Element {
+            kind: ElementKind.Canvas { ops },
+            style_box: List<StyleRefinement>(),
+            props: ElementProps.empty(),
+            children: List<Element>(),
+        }
+    }
+
+    pub fn surface(surface_id: SurfaceId, generation: u64, opacity: f32 = 1.0f32) -> Element {
+        return Element {
+            kind: ElementKind.Surface { surface_id, generation, opacity },
+            style_box: List<StyleRefinement>(),
+            props: ElementProps.empty(),
+            children: List<Element>(),
+        }
+    }
+
+    pub fn uniform_list(id: String, item_count: usize, item_height: f32, scroll_offset_y: f32 = 0.0f32) -> Element {
+        var el = Element {
+            kind: ElementKind.UniformList { item_count, item_height, scroll_offset_y },
+            style_box: List<StyleRefinement>(),
+            props: ElementProps.empty(),
+            children: List<Element>(),
+        }
+        el.props.element_id = some(ElementId.name(id))
+        el.ensure_style()
+        el.style_box[0].display = some(DisplayMode.Flex)
+        el.style_box[0].flex_direction = some(FlexDirection.Column)
+        el.style_box[0].overflow_y = some(Overflow.Scroll)
+        return el
+    }
+
+    // --- Children ---
+    pub fn child(own self, c: own Element) -> Element {
+        var out = self
+        out.children.push(c)
+        return out
+    }
+
+    pub fn text_child(own self, s: String) -> Element {
+        var out = self
+        out.children.push(Element.text(s))
+        return out
+    }
+
+    pub fn with_children(own self, list: own List<Element>) -> Element {
+        var out = self
+        if out.children.len() == 0 {
+            out.children = list
+        } else {
+            for c in list {
+                out.children.push(c.copy())
+            }
+        }
+        return out
+    }
+
+    /// Appends a list of child elements. Ideal for multi-line `[ ... ]` list literals.
+    pub fn items(own self, list: own List<Element>) -> Element {
+        return self.with_children(list)
+    }
+
+    /// Conditionally appends a child element when `cond` is true.
+    pub fn child_if(own self, cond: bool, c: own Element) -> Element {
+        if not cond {
+            return self
+        }
+        var out = self
+        out.children.push(c)
+        return out
+    }
+
+    /// Appends an optional child element when present.
+    pub fn child_some(own self, c_opt: own Element?) -> Element {
+        if let c = c_opt {
+            var out = self
+            out.children.push(c)
+            return out
+        }
+        return self
+    }
+
+    /// Centers children along both axes (`items_center().justify_center()`).
+    pub fn center(own self) -> Element {
+        return self.items_center().justify_center()
+    }
+
+    // --- Layout & Display ---
+    pub fn block(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].display = some(DisplayMode.Block); return o }
+    pub fn flex(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].display = some(DisplayMode.Flex); return o }
+    pub fn flex_col(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].display = some(DisplayMode.Flex); o.style_box[0].flex_direction = some(FlexDirection.Column); return o }
+    pub fn flex_row(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].display = some(DisplayMode.Flex); o.style_box[0].flex_direction = some(FlexDirection.Row); return o }
+    pub fn flex_wrap(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].flex_wrap = some(FlexWrap.Wrap); return o }
+    pub fn flex_1(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].flex_grow = some(1.0f32); o.style_box[0].flex_shrink = some(1.0f32); o.style_box[0].flex_basis = some(Length.Px(0.0f32)); return o }
+    pub fn flex_grow(own self, v: f32 = 1.0f32) -> Element { var o = self; o.ensure_style(); o.style_box[0].flex_grow = some(v); return o }
+    pub fn flex_shrink_0(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].flex_shrink = some(0.0f32); return o }
+    pub fn hidden(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].display = some(DisplayMode.None); return o }
+    pub fn invisible(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].visibility = some(Visibility.Hidden); return o }
+
+    pub fn grid(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].display = some(DisplayMode.Grid); return o }
+    pub fn grid_cols(own self, spec: String) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].display = some(DisplayMode.Grid)
+        match parse_grid_template(spec) {
+            ok(tracks) => { o.style_box[0].grid_cols = some(tracks) },
+            err(msg) => { o.props.style_warnings.push("invalid grid_cols '{spec}': {msg}") },
+        }
+        return o
+    }
+    pub fn try_grid_cols(own self, spec: String) -> Element ! String {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].display = some(DisplayMode.Grid)
+        o.style_box[0].grid_cols = some(try parse_grid_template(spec))
+        return o
+    }
+    pub fn grid_rows(own self, spec: String) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].display = some(DisplayMode.Grid)
+        match parse_grid_template(spec) {
+            ok(tracks) => { o.style_box[0].grid_rows = some(tracks) },
+            err(msg) => { o.props.style_warnings.push("invalid grid_rows '{spec}': {msg}") },
+        }
+        return o
+    }
+    pub fn try_grid_rows(own self, spec: String) -> Element ! String {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].display = some(DisplayMode.Grid)
+        o.style_box[0].grid_rows = some(try parse_grid_template(spec))
+        return o
+    }
+    pub fn grid_cols_tracks(own self, tracks: own List<GridTrack>) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].display = some(DisplayMode.Grid)
+        o.style_box[0].grid_cols = some(tracks)
+        return o
+    }
+    pub fn col_span(own self, span: i32) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].grid_col = some(GridPlacement.spanned(span))
+        return o
+    }
+
+    pub fn items_start(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].align_items = some(AlignItems.Start); return o }
+    pub fn items_center(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].align_items = some(AlignItems.Center); return o }
+    pub fn items_end(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].align_items = some(AlignItems.End); return o }
+    pub fn items_stretch(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].align_items = some(AlignItems.Stretch); return o }
+    pub fn justify_start(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].justify_content = some(JustifyContent.FlexStart); return o }
+    pub fn justify_center(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].justify_content = some(JustifyContent.Center); return o }
+    pub fn justify_end(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].justify_content = some(JustifyContent.FlexEnd); return o }
+    pub fn justify_between(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].justify_content = some(JustifyContent.SpaceBetween); return o }
+
+    pub fn absolute(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].position = some(Position.Absolute); return o }
+    pub fn relative(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].position = some(Position.Relative); return o }
+    pub fn inset_0(own self) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].inset_top = some(Length.Px(0.0f32))
+        o.style_box[0].inset_right = some(Length.Px(0.0f32))
+        o.style_box[0].inset_bottom = some(Length.Px(0.0f32))
+        o.style_box[0].inset_left = some(Length.Px(0.0f32))
+        return o
+    }
+    pub fn top(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].inset_top = some(l); return o }
+    pub fn left(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].inset_left = some(l); return o }
+    pub fn right(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].inset_right = some(l); return o }
+    pub fn bottom(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].inset_bottom = some(l); return o }
+
+    // --- Sizing ---
+    pub fn w(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].width = some(l); return o }
+    pub fn h(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].height = some(l); return o }
+    pub fn w_px(own self, px: f32) -> Element { return self.w(Length.Px(px)) }
+    pub fn h_px(own self, px: f32) -> Element { return self.h(Length.Px(px)) }
+    pub fn size_px(own self, px: f32) -> Element { return self.w(Length.Px(px)).h(Length.Px(px)) }
+    pub fn width(own self, px: f64) -> Element { return self.w(Length.Px(f32.nearest(px))) }
+    pub fn height(own self, px: f64) -> Element { return self.h(Length.Px(f32.nearest(px))) }
+    pub fn size(own self, px: f64) -> Element { return self.size_px(f32.nearest(px)) }
+    pub fn w_full(own self) -> Element { return self.w(Length.Fraction(1.0f32)) }
+    pub fn h_full(own self) -> Element { return self.h(Length.Fraction(1.0f32)) }
+    pub fn size_full(own self) -> Element { return self.w_full().h_full() }
+    pub fn min_w_0(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].min_width = some(Length.Px(0.0f32)); return o }
+    pub fn min_h_0(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].min_height = some(Length.Px(0.0f32)); return o }
+    pub fn min_w(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].min_width = some(l); return o }
+    pub fn min_h(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].min_height = some(l); return o }
+    pub fn max_w(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].max_width = some(l); return o }
+    pub fn max_h(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].max_height = some(l); return o }
+
+    // --- Spacing ---
+    pub fn gap(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].gap_x = some(l); o.style_box[0].gap_y = some(l); return o }
+    pub fn gap_px(own self, px: f32) -> Element { return self.gap(Length.Px(px)) }
+    pub fn gap_val(own self, px: f64) -> Element { return self.gap(Length.Px(f32.nearest(px))) }
+    pub fn gap_1(own self) -> Element { return self.gap(Length.Px(4.0f32)) }
+    pub fn gap_2(own self) -> Element { return self.gap(Length.Px(8.0f32)) }
+    pub fn gap_3(own self) -> Element { return self.gap(Length.Px(12.0f32)) }
+    pub fn gap_4(own self) -> Element { return self.gap(Length.Px(16.0f32)) }
+
+    pub fn p(own self, l: Length) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].padding_top = some(l)
+        o.style_box[0].padding_right = some(l)
+        o.style_box[0].padding_bottom = some(l)
+        o.style_box[0].padding_left = some(l)
+        return o
+    }
+    pub fn p_px(own self, px: f32) -> Element { return self.p(Length.Px(px)) }
+    pub fn pad(own self, px: f64) -> Element { return self.p(Length.Px(f32.nearest(px))) }
+    pub fn pad_x(own self, px: f64) -> Element { return self.px(Length.Px(f32.nearest(px))) }
+    pub fn pad_y(own self, px: f64) -> Element { return self.py(Length.Px(f32.nearest(px))) }
+    pub fn p_1(own self) -> Element { return self.p(Length.Px(4.0f32)) }
+    pub fn p_2(own self) -> Element { return self.p(Length.Px(8.0f32)) }
+    pub fn p_3(own self) -> Element { return self.p(Length.Px(12.0f32)) }
+    pub fn p_4(own self) -> Element { return self.p(Length.Px(16.0f32)) }
+    pub fn px(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].padding_left = some(l); o.style_box[0].padding_right = some(l); return o }
+    pub fn py(own self, l: Length) -> Element { var o = self; o.ensure_style(); o.style_box[0].padding_top = some(l); o.style_box[0].padding_bottom = some(l); return o }
+    pub fn px_px(own self, v: f32) -> Element { return self.px(Length.Px(v)) }
+    pub fn py_px(own self, v: f32) -> Element { return self.py(Length.Px(v)) }
+
+    pub fn m(own self, l: Length) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].margin_top = some(l)
+        o.style_box[0].margin_right = some(l)
+        o.style_box[0].margin_bottom = some(l)
+        o.style_box[0].margin_left = some(l)
+        return o
+    }
+
+    // --- Visual styling ---
+    pub fn bg(own self, color: Rgba) -> Element { var o = self; o.ensure_style(); o.style_box[0].background = some(Background.solid(color)); return o }
+    pub fn bg_fill(own self, bg: Background) -> Element { var o = self; o.ensure_style(); o.style_box[0].background = some(bg); return o }
+    pub fn opacity(own self, v: f32) -> Element { var o = self; o.ensure_style(); o.style_box[0].opacity = some(v); return o }
+    pub fn alpha(own self, v: f64) -> Element { var o = self; o.ensure_style(); o.style_box[0].opacity = some(f32.nearest(v)); return o }
+
+    pub fn border_1(own self) -> Element { return self.border_width(Length.Px(1.0f32)) }
+    pub fn border_2(own self) -> Element { return self.border_width(Length.Px(2.0f32)) }
+    pub fn border_width(own self, l: Length) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].border_top = some(l)
+        o.style_box[0].border_right = some(l)
+        o.style_box[0].border_bottom = some(l)
+        o.style_box[0].border_left = some(l)
+        return o
+    }
+    pub fn border_color(own self, c: Rgba) -> Element { var o = self; o.ensure_style(); o.style_box[0].border_color = some(c); return o }
+    pub fn border_dashed(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].border_style = some(BorderStyle.Dashed); return o }
+
+    pub fn rounded(own self, l: Length) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].radius_top_left = some(l)
+        o.style_box[0].radius_top_right = some(l)
+        o.style_box[0].radius_bottom_right = some(l)
+        o.style_box[0].radius_bottom_left = some(l)
+        return o
+    }
+    pub fn rounded_sm(own self) -> Element { return self.rounded(Length.Px(4.0f32)) }
+    pub fn radius(own self, px: f64) -> Element { return self.rounded(Length.Px(f32.nearest(px))) }
+    pub fn rounded_md(own self) -> Element { return self.rounded(Length.Px(6.0f32)) }
+    pub fn rounded_lg(own self) -> Element { return self.rounded(Length.Px(10.0f32)) }
+    pub fn rounded_full(own self) -> Element { return self.rounded(Length.Px(9999.0f32)) }
+
+    pub fn shadow(own self, s: BoxShadow) -> Element {
+        var o = self
+        o.ensure_style()
+        var list = if let existing = o.style_box[0].box_shadows { existing.copy() } else { List<BoxShadow>() }
+        list.push(s)
+        o.style_box[0].box_shadows = some(list)
+        return o
+    }
+
+    pub fn overflow_hidden(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].overflow_x = some(Overflow.Hidden); o.style_box[0].overflow_y = some(Overflow.Hidden); return o }
+    pub fn overflow_y_scroll(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].overflow_y = some(Overflow.Scroll); return o }
+    pub fn overflow_x_scroll(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].overflow_x = some(Overflow.Scroll); return o }
+    pub fn scrollbar_hidden(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].scrollbar_hidden = some(true); return o }
+    pub fn cursor_pointer(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].cursor = some(CursorStyle.PointingHand); return o }
+    pub fn cursor_text(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].cursor = some(CursorStyle.IBeam); return o }
+
+    // --- Text styling ---
+    pub fn text_color(own self, c: Rgba) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.color = some(c); return o }
+    pub fn text_size(own self, px: f32) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.font_size = some(Length.Px(px)); return o }
+    pub fn font_size(own self, px: f64) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.font_size = some(Length.Px(f32.nearest(px))); return o }
+    pub fn text_xs(own self) -> Element { return self.text_size(11.0f32) }
+    pub fn text_sm(own self) -> Element { return self.text_size(13.0f32) }
+    pub fn text_base(own self) -> Element { return self.text_size(14.0f32) }
+    pub fn text_lg(own self) -> Element { return self.text_size(18.0f32) }
+    pub fn text_xl(own self) -> Element { return self.text_size(22.0f32) }
+    pub fn font_bold(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.font_weight = some(700.0f32); return o }
+    pub fn font_semibold(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.font_weight = some(600.0f32); return o }
+    pub fn font_italic(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.font_style = some(FontStyle.Italic); return o }
+    pub fn text_center(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.text_align = some(TextAlign.Center); return o }
+    pub fn whitespace_nowrap(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.white_space = some(WhiteSpace.Nowrap); return o }
+    pub fn truncate_text(own self) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.text_overflow = some(TextOverflow.Truncate); return o }
+    pub fn text_overflow(own self, mode: TextOverflow) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.text_overflow = some(mode); return o }
+    pub fn line_clamp(own self, lines: i32) -> Element { var o = self; o.ensure_style(); o.style_box[0].text.line_clamp = some(lines); return o }
+
+    // --- Identity, Interactivity, Focus, Accessibility ---
+    pub fn id(own self, name: String) -> Element { var o = self; o.props.element_id = some(ElementId.name(name)); return o }
+    pub fn id_indexed(own self, name: String, index: usize) -> Element { var o = self; o.props.element_id = some(ElementId.indexed(name, index)); return o }
+    pub fn test_id(own self, tid: String) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].test_id = some(tid.copy()); return o }
+    pub fn role(own self, r: AccessibilityRole) -> Element { var o = self; o.props.role = some(r); return o }
+    pub fn aria_label(own self, label: String) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].aria_label = some(label.copy()); return o }
+    pub fn aria_value(own self, val: String) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].aria_value = some(val.copy()); return o }
+    pub fn aria_placeholder(own self, ph: String) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].aria_placeholder = some(ph.copy()); return o }
+    pub fn aria_disabled(own self, disabled: bool = true) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].aria_disabled = disabled; return o }
+    pub fn aria_checked(own self, checked: bool) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].aria_checked = some(checked); return o }
+    pub fn aria_selected(own self, selected: bool) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].aria_selected = some(selected); return o }
+    pub fn aria_expanded(own self, expanded: bool) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].aria_expanded = some(expanded); return o }
+    pub fn aria_secure(own self, masked_len: i32 = 0) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].aria_secure = true; o.props.extra[0].aria_secure_len = masked_len; return o }
+    pub fn aria_numeric(own self, val: f64, min_v: f64? = none, max_v: f64? = none) -> Element {
+        var o = self
+        o.props.ensure_extra()
+        o.props.extra[0].aria_numeric = some(val)
+        o.props.extra[0].aria_min = min_v
+        o.props.extra[0].aria_max = max_v
+        return o
+    }
+    pub fn key_context(own self, name: String) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].key_context = some(KeyContext.from_name(name)); return o }
+    pub fn track_focus(own self, handle: FocusHandle) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].focus_handle = some(handle); return o }
+    pub fn tab_index(own self, idx: i32) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].tab_index = some(idx); return o }
+    pub fn hover_style(own self, r: own StyleRefinement) -> Element { var o = self; o.props.set_state_style(STATE_STYLE_HOVER, r); return o }
+    pub fn active_style(own self, r: own StyleRefinement) -> Element { var o = self; o.props.set_state_style(STATE_STYLE_ACTIVE, r); return o }
+    pub fn focus_visible_style(own self, r: own StyleRefinement) -> Element { var o = self; o.props.set_state_style(STATE_STYLE_FOCUS_VISIBLE, r); return o }
+    pub fn on_click(own self, tag: String, payload: String = "") -> Element {
+        var o = self
+        o.props.on_click_tag = some(tag.copy())
+        o.props.on_click_payload = payload.copy()
+        return o
+    }
+    pub fn on_action(own self, action_name: String, command_tag: String, payload: String = "") -> Element {
+        var o = self
+        o.props.ensure_extra()
+        o.props.extra[0].actions.push(ActionBinding {
+            action_name: action_name.copy(),
+            command_tag: command_tag.copy(),
+            payload: payload.copy(),
+        })
+        return o
+    }
+    pub fn with_scroll_offset(own self, offset: Point) -> Element { var o = self; o.props.scroll_offset = offset; return o }
+    pub fn deferred(own self, priority: i32 = 1) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].is_deferred = true; o.props.extra[0].deferred_priority = priority; return o }
+    pub fn block_mouse(own self, flag: bool = true) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].block_mouse = flag; return o }
+    pub fn on_mouse_down(own self, tag: String) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].on_mouse_down_tag = some(tag.copy()); return o }
+    pub fn on_mouse_move(own self, tag: String) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].on_mouse_move_tag = some(tag.copy()); return o }
+    pub fn on_scroll(own self, tag: String) -> Element { var o = self; o.props.ensure_extra(); o.props.extra[0].on_scroll_tag = some(tag.copy()); return o }
+    pub fn anchored_at(own self, pos: Point) -> Element {
+        var o = self
+        o.ensure_style()
+        o.style_box[0].position = some(Position.Absolute)
+        o.style_box[0].inset_left = some(Length.Px(pos.x))
+        o.style_box[0].inset_top = some(Length.Px(pos.y))
+        o.props.ensure_extra()
+        o.props.extra[0].anchor_position = some(pos)
+        return o
+    }
+    pub fn view_cache(own self, key: String, version: u64) -> Element {
+        var o = self
+        o.props.ensure_extra()
+        o.props.extra[0].view_cache_key = some(key.copy())
+        o.props.extra[0].view_cache_version = version
+        return o
+    }
+    /// Positions an absolutely-positioned caret element using the active `TextSystem`'s proportional measurement of `prefix`.
+    pub fn caret_prefix(own self, prefix: String) -> Element {
+        var o = self
+        o.props.ensure_extra()
+        o.props.extra[0].caret_measure_prefix = some(prefix.copy())
+        return o
+    }
+    /// Attaches exact UTF-8 byte selection offsets and the current-line caret prefix/y-offset so IME & accessibility report exact proportional metrics.
+    pub fn aria_selection(own self, start: i32, end: i32, caret_prefix: String = "", caret_y: f32 = 0.0f32) -> Element {
+        var o = self
+        o.props.ensure_extra()
+        o.props.extra[0].aria_selection_start = start
+        o.props.extra[0].aria_selection_end = end
+        o.props.extra[0].aria_caret_prefix = some(caret_prefix.copy())
+        o.props.extra[0].aria_caret_y = caret_y
+        return o
+    }
+}
+
+/// Computes visual bounds for an overlay scrollbar thumb given viewport/content heights and scroll offset.
+pub fn compute_scrollbar_thumb(track_bounds: Bounds, viewport_h: f32, content_h: f32, scroll_y: f32, hovered: bool) -> Bounds? {
+    if content_h <= viewport_h + 0.5f32 or viewport_h <= 0.0f32 {
+        return none
+    }
+    let ratio = clamp_f32(viewport_h / content_h, 0.05f32, 1.0f32)
+    let thumb_h = max_f32(20.0f32, track_bounds.height() * ratio)
+    let max_scroll = max_f32(1.0f32, content_h - viewport_h)
+    let progress = clamp_f32(scroll_y / max_scroll, 0.0f32, 1.0f32)
+    let thumb_y = track_bounds.top() + (track_bounds.height() - thumb_h) * progress
+    let thumb_w = if hovered { 10.0f32 } else { 6.0f32 }
+    return some(Bounds.new(track_bounds.right() - thumb_w - 2.0f32, thumb_y, thumb_w, thumb_h))
+}
+
+@test
+fn test_fluent_element_builder() {
+    let el = Element.div().id("save-btn").flex_row().items_center().justify_center().px_px(12.0f32).py_px(6.0f32).rounded_md().role(AccessibilityRole.Button).aria_label("Save").on_click("save", "doc-1").text_child("Save")
+    assert(el.children.len() == 1)
+    assert(el.props.role == some(AccessibilityRole.Button))
+    assert(el.props.on_click_tag == some(String("save")))
+}

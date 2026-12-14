@@ -1,0 +1,104 @@
+/// Public API surface snapshot exporter and checker for GPUI.Calx packages (ports packaging/api-tool).
+import std.env.{args}
+import std.fs
+
+fn extract_public_decls(source: String) -> List<String> {
+    var out = List<String>()
+    for line in source.split("\n") {
+        let t = line.trim()
+        if t.starts_with("pub struct ") or
+            t.starts_with("pub enum ") or
+            t.starts_with("pub interface ") or
+            t.starts_with("pub fn ") or
+            t.starts_with("pub const ") {
+            var sig = t.copy()
+            if let brace = sig.find("\{") {
+                sig = sig[0..brace].trim()
+            }
+            out.push(sig)
+        }
+    }
+    return out
+}
+
+fn scan_package(pkg_name: String, pkg_dir: String) -> String ! String {
+    let ok(entries) = fs.list(pkg_dir) else {
+        fail "failed to list {pkg_dir}"
+    }
+    var files = List<String>()
+    for e in entries {
+        if e.ends_with(".calx") {
+            files.push(e.copy())
+        }
+    }
+    files.sort_by(|a, b| a.cmp(b))
+    var out = "# Public API snapshot for {pkg_name}\n"
+    for f in files {
+        let full = "{pkg_dir}/{f}"
+        let ok(txt_opt) = fs.read_text(full) else {
+            fail "failed reading {full}"
+        }
+        if let txt = txt_opt {
+            let decls = extract_public_decls(txt)
+            if decls.len() > 0 {
+                out.push_str("\n## {f}\n")
+                for d in decls {
+                    out.push_str("{d}\n")
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn main() ! String {
+    let argv = args()
+    let check_mode = argv.len() > 0 and argv[0] == "--check"
+    let pkgs = [
+        "gpx",
+        "gpx_cross_native",
+        "gpx_platform_headless",
+        "gpx_platform_mac",
+        "gpx_renderer_wgpu",
+        "gpx_platform_linux",
+        "gpx_platform_windows",
+        "gpx_platform_web",
+        "gpx_components",
+        "gpx_kit",
+        "gpx_desktop",
+        "gpx_devtools",
+        "gpx_testing",
+        "gpx_lint",
+    ]
+    match fs.make_dir_all("api") {
+        ok => {},
+        err(_) => fail "failed creating api directory",
+    }
+    var mismatches: usize = 0
+    for pkg in pkgs {
+        let snap = try scan_package(pkg, "packages/{pkg}")
+        let snap_path = "api/{pkg}.txt"
+        if check_mode {
+            let ok(cur_opt) = fs.read_text(snap_path) else {
+                fail "could not read {snap_path}"
+            }
+            if cur_opt != some(snap.copy()) {
+                eprintln("API snapshot drift in {snap_path}")
+                mismatches += 1
+            }
+        } else {
+            match fs.write_text(snap_path, snap) {
+                ok => {},
+                err(_) => fail "failed writing {snap_path}",
+            }
+        }
+    }
+    if check_mode {
+        if mismatches > 0 {
+            fail "api-check failed: {mismatches} snapshot(s) out of date"
+        }
+        println("api-check: all {pkgs.len()} package API snapshots match")
+    } else {
+        println("api-export: wrote {pkgs.len()} package API snapshots under api/")
+    }
+}

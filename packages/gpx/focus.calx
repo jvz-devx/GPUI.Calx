@@ -1,0 +1,169 @@
+/// FocusId, FocusHandle, TabStopMap, and WindowFocus tracking.
+import input.{DispatchTree}
+
+pub struct FocusId {
+    pub id: u64 = 0u64
+}
+
+pub struct FocusHandle {
+    pub id: FocusId
+    pub tab_stop: bool = false
+    pub tab_index: i32 = 0
+}
+
+impl FocusHandle {
+    pub fn new(id: u64) -> FocusHandle {
+        return FocusHandle { id: FocusId { id }, tab_stop: false, tab_index: 0 }
+    }
+
+    pub fn with_tab_stop(self, enabled: bool) -> FocusHandle {
+        return FocusHandle { id: self.id, tab_stop: enabled, tab_index: self.tab_index }
+    }
+
+    pub fn with_tab_index(self, index: i32) -> FocusHandle {
+        return FocusHandle { id: self.id, tab_stop: true, tab_index: index }
+    }
+
+    pub fn is_focused(self, focus: WindowFocus) -> bool {
+        return focus.focused == some(self.id)
+    }
+
+    pub fn contains_focused(self, focus: WindowFocus, tree: DispatchTree) -> bool {
+        if let f = focus.focused {
+            return f == self.id or tree.is_descendant_focus(self.id.id, f.id)
+        }
+        return false
+    }
+}
+
+pub struct TabStopEntry {
+    pub focus_id: FocusId
+    pub tab_index: i32
+    pub tree_order: usize
+}
+
+pub struct TabStopMap {
+    pub entries: List<TabStopEntry>
+}
+
+impl TabStopMap {
+    pub fn new() -> TabStopMap {
+        return TabStopMap { entries: List<TabStopEntry>() }
+    }
+
+    pub fn clear(mut self) {
+        self.entries.clear()
+    }
+
+    pub fn register(mut self, focus_id: FocusId, tab_index: i32) {
+        let order = self.entries.len()
+        self.entries.push(TabStopEntry { focus_id, tab_index, tree_order: order })
+    }
+
+    pub fn ordered_ids(self) -> List<FocusId> {
+        var positive = List<TabStopEntry>()
+        var zero = List<TabStopEntry>()
+        for e in self.entries {
+            if e.tab_index > 0 {
+                positive.push(e)
+            } else if e.tab_index == 0 {
+                zero.push(e)
+            }
+        }
+        positive.sort_by_key(|e| e.tab_index)
+        var out = List<FocusId>()
+        for e in positive {
+            out.push(e.focus_id)
+        }
+        for e in zero {
+            out.push(e.focus_id)
+        }
+        return out
+    }
+
+    pub fn next_focus(self, current: FocusId?) -> FocusId? {
+        let ids = self.ordered_ids()
+        if ids.len() == 0 {
+            return none
+        }
+        if let cur = current {
+            for i in 0usize..ids.len() {
+                if ids[i] == cur {
+                    return some(ids[(i + 1) % ids.len()])
+                }
+            }
+        }
+        return some(ids[0])
+    }
+
+    pub fn prev_focus(self, current: FocusId?) -> FocusId? {
+        let ids = self.ordered_ids()
+        if ids.len() == 0 {
+            return none
+        }
+        if let cur = current {
+            for i in 0usize..ids.len() {
+                if ids[i] == cur {
+                    let prev = if i == 0 { ids.len() - 1 } else { i - 1 }
+                    return some(ids[prev])
+                }
+            }
+        }
+        return some(ids[ids.len() - 1])
+    }
+}
+
+pub struct WindowFocus {
+    pub focused: FocusId? = none
+    pub focus_visible: bool = false
+    pub tab_stops: TabStopMap
+}
+
+impl WindowFocus {
+    pub fn new() -> WindowFocus {
+        return WindowFocus { focused: none, focus_visible: false, tab_stops: TabStopMap.new() }
+    }
+
+    pub fn focus(mut self, id: FocusId, keyboard: bool = false) {
+        self.focused = some(id)
+        self.focus_visible = keyboard
+    }
+
+    pub fn blur(mut self) {
+        self.focused = none
+        self.focus_visible = false
+    }
+
+    pub fn focus_next(mut self) -> FocusId? {
+        if let next = self.tab_stops.next_focus(self.focused) {
+            self.focused = some(next)
+            self.focus_visible = true
+            return some(next)
+        }
+        return none
+    }
+
+    pub fn focus_prev(mut self) -> FocusId? {
+        if let prev = self.tab_stops.prev_focus(self.focused) {
+            self.focused = some(prev)
+            self.focus_visible = true
+            return some(prev)
+        }
+        return none
+    }
+}
+
+@test
+fn test_tab_stop_order_and_cycling() {
+    var wf = WindowFocus.new()
+    let a = FocusId { id: 1u64 }
+    let b = FocusId { id: 2u64 }
+    let c = FocusId { id: 3u64 }
+    wf.tab_stops.register(a, 0)
+    wf.tab_stops.register(b, 2)
+    wf.tab_stops.register(c, 1)
+    assert(wf.focus_next() == some(c))
+    assert(wf.focus_next() == some(b))
+    assert(wf.focus_next() == some(a))
+    assert(wf.focus_prev() == some(b))
+}

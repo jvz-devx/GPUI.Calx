@@ -1,0 +1,21 @@
+[package]
+name = "gpx_cross_native"
+version = "0.1.0"
+description = "UniFFI-generated Calx bindings for GPUI.Calx cross-platform Rust engine"
+
+[c.macos]
+sources = ["gpx_cross_native_ffi.c"]
+flags = ["-Wno-unused-function", "-Wno-unused-parameter", "-Wl,-rpath,artifacts/native", "-Wl,-rpath,@executable_path/native", "-Wl,-rpath,@loader_path/../../artifacts/native"]
+library_path = ["../../artifacts/native"]
+libraries = ["gpx_cross_native"]
+
+[c.linux]
+sources = ["gpx_cross_native_ffi.c"]
+flags = ["-Wno-unused-function", "-Wno-unused-parameter", "-Wl,-rpath,$ORIGIN/../../artifacts/native", "-Wl,-rpath,artifacts/native"]
+library_path = ["../../artifacts/native"]
+libraries = ["gpx_cross_native"]
+
+[c.windows]
+sources = ["gpx_cross_native_ffi.c"]
+library_path = ["../../artifacts/native"]
+libraries = ["gpx_cross_native"]

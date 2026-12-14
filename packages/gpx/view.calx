@@ -1,0 +1,243 @@
+/// Ergonomic View interface and ViewCx render/update context bundling Theme, reactive StateTracker, and dirty tracking.
+import color.{Rgba}
+import element.{Element, UiCommand}
+import entity.{Entity, EntityId, EntityStore, State, StateTracker}
+import style.{Theme}
+import surface.{SurfaceSource}
+
+pub struct PendingKeyBinding {
+    pub spec: String
+    pub action: String
+    pub context: String? = none
+}
+
+pub struct PendingSurfaceUpload {
+    pub surface_id: u64
+    pub generation: u64
+    pub width: i32
+    pub height: i32
+    pub pixels: List<u8>
+}
+
+/// Context passed to `View.render` and `View.update`, holding reactive state tracking, entities, theme, and dirty flags.
+pub struct ViewCx {
+    pub theme: Theme
+    pub dark: bool = true
+    pub states: StateTracker
+    pub entities: EntityStore
+    pub dirty: bool = true
+    pub last_tracked_reads: List<u64>
+    pub accent_override: Rgba? = none
+    pub key_bindings: List<PendingKeyBinding>
+    pub pending_surfaces: List<PendingSurfaceUpload>
+}
+
+impl ViewCx {
+    pub fn new(dark: bool = true) -> ViewCx {
+        return ViewCx {
+            theme: if dark { Theme.dark() } else { Theme.light() },
+            dark,
+            states: StateTracker.new(),
+            entities: EntityStore.new(),
+            dirty: true,
+            last_tracked_reads: List<u64>(),
+            accent_override: none,
+            key_bindings: List<PendingKeyBinding>(),
+            pending_surfaces: List<PendingSurfaceUpload>(),
+        }
+    }
+
+    pub fn with_theme(theme: own Theme, dark: bool = true) -> ViewCx {
+        return ViewCx {
+            theme,
+            dark,
+            states: StateTracker.new(),
+            entities: EntityStore.new(),
+            dirty: true,
+            last_tracked_reads: List<u64>(),
+            accent_override: none,
+            key_bindings: List<PendingKeyBinding>(),
+            pending_surfaces: List<PendingSurfaceUpload>(),
+        }
+    }
+
+    /// Registers a keyboard shortcut binding to be applied by the host window (`DesktopApp`, `MacDesktopHost`, or `UiSession`).
+    pub fn bind_key(mut self, spec: String, action: String, context: String = "") {
+        let ctx_opt: String? = if context.len() > 0 { some(context.copy()) } else { none }
+        self.key_bindings.push(PendingKeyBinding {
+            spec: spec.copy(),
+            action: action.copy(),
+            context: ctx_opt,
+        })
+    }
+
+    /// Registers the latest frame of a `SurfaceSource` to be uploaded into the host window and GPU surface host.
+    pub fn register_surface(mut self, source: SurfaceSource) {
+        if let f = source.latest_frame {
+            self.pending_surfaces.push(PendingSurfaceUpload {
+                surface_id: source.id.value,
+                generation: f.generation,
+                width: f.width,
+                height: f.height,
+                pixels: f.rgba_pixels.copy(),
+            })
+        }
+    }
+
+    /// Registers raw straight-alpha RGBA8 pixels for a surface id/generation.
+    pub fn register_surface_pixels(mut self, surface_id: u64, generation: u64, width: i32, height: i32, pixels: List<u8>) {
+        self.pending_surfaces.push(PendingSurfaceUpload {
+            surface_id,
+            generation,
+            width,
+            height,
+            pixels: pixels.copy(),
+        })
+    }
+
+    pub fn take_pending_key_bindings(mut self) -> List<PendingKeyBinding> {
+        let out = self.key_bindings.copy()
+        self.key_bindings.clear()
+        return out
+    }
+
+    pub fn take_pending_surfaces(mut self) -> List<PendingSurfaceUpload> {
+        let out = self.pending_surfaces.copy()
+        self.pending_surfaces.clear()
+        return out
+    }
+
+    /// Creates a new entity owned by this view context's `EntityStore`.
+    pub fn new_entity<T>(mut self, value: own T, type_name: String = "Entity") -> Entity<T> {
+        return self.entities.insert(value, type_name)
+    }
+
+    /// Reads an entity owned by this view context.
+    pub fn read_entity<T, R>(self, entity: Entity<T>, f: Fn(T) -> R) -> R {
+        return self.entities.read(entity, f)
+    }
+
+    /// Updates an entity owned by this view context and marks the view dirty.
+    pub fn update_entity<T>(mut self, entity: Entity<T>, f: Fn(T) -> T) {
+        self.entities.update_with(entity, f)
+        self.entities.notify(entity.id)
+        self.dirty = true
+    }
+
+    /// Marks an entity dirty and flags this view for re-render.
+    pub fn notify_entity(mut self, id: EntityId) {
+        self.entities.notify(id)
+        self.dirty = true
+    }
+
+    /// Returns true if the view is explicitly dirty or any tracked `State<T>` read or `Entity` changed.
+    pub fn has_dirty_tracked_reads(self) -> bool {
+        if self.dirty {
+            return true
+        }
+        if self.entities.dirty_entities.len() > 0 {
+            return true
+        }
+        for cid in self.last_tracked_reads {
+            if self.states.dirty_cells.contains(cid) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Clears consumed dirty flags after a frame has rendered.
+    pub fn clear_dirty_after_render(mut self) {
+        self.dirty = false
+        self.states.dirty_cells.clear()
+        _ = self.entities.take_dirty()
+    }
+
+    /// Creates a new reactive `State<T>` cell tracked by this view context.
+    pub fn state<T: Equal>(mut self, initial: own T, debug_name: String = "State") -> State<T> {
+        return State.new(mut self.states, initial, debug_name)
+    }
+
+    /// Reads a reactive `State<T>` and records a dependency during `render`.
+    pub fn read<T: Equal>(mut self, cell: State<T>) -> T {
+        return cell.get(mut self.states)
+    }
+
+    /// Updates a reactive `State<T>` and marks the view dirty if the value changed.
+    pub fn write<T: Equal>(mut self, cell: mut State<T>, value: own T) -> bool {
+        let changed = cell.set(mut self.states, value)
+        if changed {
+            self.dirty = true
+        }
+        return changed
+    }
+
+    pub fn notify(mut self) {
+        self.dirty = true
+    }
+
+    pub fn set_dark(mut self, dark: bool) {
+        self.dark = dark
+        self.theme = if dark { Theme.dark() } else { Theme.light() }
+        self.dirty = true
+    }
+
+    pub fn toggle_dark(mut self) {
+        let next = not self.dark
+        self.set_dark(next)
+    }
+
+    pub fn is_dark(self) -> bool {
+        return self.dark
+    }
+
+    pub fn set_accent(mut self, accent: Rgba) {
+        self.accent_override = some(accent)
+        self.dirty = true
+    }
+}
+
+/// Opinionated view contract for mounted apps and headless `UiSession.mount(...)` tests.
+pub interface View {
+    fn render(self, cx: mut ViewCx) -> Element
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx)
+}
+
+/// Typed message view contract enabling exhaustive `match` dispatch over an `enum Msg`.
+pub interface TypedView<M> {
+    fn render(self, cx: mut ViewCx) -> Element
+    fn decode(self, cmd: UiCommand) -> M?
+    fn update_msg(mut self, msg: own M, cx: mut ViewCx)
+}
+
+/// Adapts any `TypedView<M>` into a standard `View` for mounting in `UiSession` or desktop hosts.
+pub struct TypedViewAdapter<M, V: TypedView<M>> {
+    pub inner: V
+}
+
+impl<M, V: TypedView<M>> View for TypedViewAdapter<M, V> {
+    fn render(self, cx: mut ViewCx) -> Element {
+        return self.inner.render(mut cx)
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if let msg = self.inner.decode(cmd) {
+            self.inner.update_msg(msg, mut cx)
+        }
+    }
+}
+
+@test
+fn test_view_cx_reactive_state() {
+    var cx = ViewCx.new(true)
+    var count = cx.state(0, "count")
+    cx.states.begin_tracking()
+    let v = cx.read(count)
+    let reads = cx.states.end_tracking()
+    assert(v == 0 and reads.len() == 1)
+    assert(cx.write(mut count, 5))
+    assert(cx.dirty)
+    assert(count.peek() == 5)
+    cx.toggle_dark()
+    assert(not cx.is_dark())
+}

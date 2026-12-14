@@ -1,0 +1,727 @@
+/// UTF-8 TextEditModel with selection, word movement, undo/redo, IME composition, and password masking.
+
+struct EditSnapshot {
+    text: String
+    anchor: usize
+    cursor: usize
+}
+
+pub struct TextEditModel {
+    pub text: String
+    pub anchor: usize = 0
+    pub cursor: usize = 0
+    pub marked_start: usize? = none
+    pub marked_end: usize? = none
+    pub multiline: bool = false
+    pub secure: bool = false
+    pub read_only: bool = false
+    pub placeholder: String
+    undo_stack: List<EditSnapshot>
+    redo_stack: List<EditSnapshot>
+    last_edit_kind: String
+}
+
+impl TextEditModel {
+    pub fn new(initial: String = "", placeholder: String = "", multiline: bool = false, secure: bool = false) -> TextEditModel {
+        let len = initial.len()
+        return TextEditModel {
+            text: initial.copy(),
+            anchor: len,
+            cursor: len,
+            marked_start: none,
+            marked_end: none,
+            multiline,
+            secure,
+            read_only: false,
+            placeholder: placeholder.copy(),
+            undo_stack: List<EditSnapshot>(),
+            redo_stack: List<EditSnapshot>(),
+            last_edit_kind: String(),
+        }
+    }
+
+    pub fn break_undo_group(mut self) {
+        self.last_edit_kind = String()
+    }
+
+    pub fn selection_range(self) -> (usize, usize) {
+        return if self.anchor <= self.cursor { (self.anchor, self.cursor) } else { (self.cursor, self.anchor) }
+    }
+
+    pub fn has_selection(self) -> bool {
+        return self.anchor != self.cursor
+    }
+
+    pub fn selected_text(self) -> String {
+        let (a, b) = self.selection_range()
+        return self.text[a..b]
+    }
+
+    pub fn display_text(self) -> String {
+        if not self.secure {
+            return self.text.copy()
+        }
+        var out = String()
+        for _r in self.text.runes() {
+            out.push_str("•")
+        }
+        return out
+    }
+
+    /// Maps a UTF-8 byte offset in `self.text` to the corresponding byte offset in `self.display_text()` (safe for 3-byte `•` bullets in secure mode).
+    pub fn display_byte_offset(self, raw_byte: usize) -> usize {
+        let clamped = if raw_byte <= self.text.len() { raw_byte } else { self.text.len() }
+        if not self.secure {
+            return clamped
+        }
+        var runes_before: usize = 0usize
+        for _r in self.text[0..clamped].runes() {
+            runes_before += 1usize
+        }
+        return runes_before * 3usize
+    }
+
+    pub fn rune_count(self) -> usize {
+        var n: usize = 0
+        for _r in self.text.runes() { n += 1 }
+        return n
+    }
+
+    /// Returns `(line_index, rune_column)` for the current UTF-8 byte `cursor` offset.
+    pub fn cursor_line_and_col(self) -> (usize, usize) {
+        let limit = if self.cursor <= self.text.len() { self.cursor } else { self.text.len() }
+        let prefix = self.text[0..limit]
+        var line: usize = 0usize
+        var col: usize = 0usize
+        for r in prefix.runes() {
+            if u32(r) == 10u32 {
+                line += 1usize
+                col = 0usize
+            } else {
+                col += 1usize
+            }
+        }
+        return (line, col)
+    }
+
+    /// Copies the selected text (returns empty string if `secure` or no selection).
+    pub fn copy_selection(self) -> String {
+        if self.secure or not self.has_selection() {
+            return String()
+        }
+        return self.selected_text()
+    }
+
+    /// Cuts the selected text and returns it (returns empty string if `secure`, `read_only`, or no selection).
+    pub fn cut_selection(mut self) -> String {
+        if self.secure or self.read_only or not self.has_selection() {
+            return String()
+        }
+        let cut = self.selected_text()
+        self.backspace()
+        return cut
+    }
+
+    fn push_undo(mut self) {
+        self.undo_stack.push(EditSnapshot {
+            text: self.text.copy(),
+            anchor: self.anchor,
+            cursor: self.cursor,
+        })
+        if self.undo_stack.len() > 256 {
+            _ = self.undo_stack.remove(0usize)
+        }
+        self.redo_stack.clear()
+    }
+
+    fn prev_rune_boundary(self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0usize
+        }
+        let bytes = self.text.to_bytes()
+        var p = pos - 1
+        while p > 0 and (bytes[p] & 0xC0u8) == 0x80u8 {
+            p -= 1
+        }
+        return p
+    }
+
+    fn next_rune_boundary(self, pos: usize) -> usize {
+        let bytes = self.text.to_bytes()
+        if pos >= bytes.len() {
+            return bytes.len()
+        }
+        var p = pos + 1
+        while p < bytes.len() and (bytes[p] & 0xC0u8) == 0x80u8 {
+            p += 1
+        }
+        return p
+    }
+
+    pub fn insert_text(mut self, s: String) {
+        let has_marked = self.marked_start != none and self.marked_end != none
+        if self.read_only or (s.len() == 0 and not has_marked) {
+            return
+        }
+        var clean = String()
+        if self.multiline {
+            clean = s.copy()
+        } else {
+            for r in s.runes() {
+                if u32(r) != 10u32 and u32(r) != 13u32 {
+                    clean.push_str("{r}")
+                }
+            }
+        }
+        let is_single_non_space = clean.len() == 1 and clean.byte_at(0) > 32u8 and not self.has_selection() and not has_marked
+        if not (is_single_non_space and self.last_edit_kind == "typing") {
+            self.push_undo()
+        }
+        self.last_edit_kind = if is_single_non_space { String("typing") } else { String() }
+        let (a, b) = if let ms = self.marked_start {
+            if let me = self.marked_end {
+                let lo = if ms <= self.text.len() { ms } else { self.text.len() }
+                let hi = if me <= self.text.len() and me >= lo { me } else { lo }
+                (lo, hi)
+            } else {
+                self.selection_range()
+            }
+        } else {
+            self.selection_range()
+        }
+        let before = self.text[0..a]
+        let after = self.text[b..self.text.len()]
+        self.text = "{before}{clean}{after}"
+        let next_pos = a + clean.len()
+        self.anchor = next_pos
+        self.cursor = next_pos
+        self.marked_start = none
+        self.marked_end = none
+    }
+
+    /// Replaces an explicit UTF-8 byte range `[start, end)` with `s` (used for macOS IME press-and-hold & Dictation).
+    pub fn replace_byte_range(mut self, start: usize, end: usize, s: String) {
+        if self.read_only {
+            return
+        }
+        let n = self.text.len()
+        let lo = if start <= n { start } else { n }
+        let hi = if end <= n and end >= lo { end } else { lo }
+        self.push_undo()
+        self.last_edit_kind = String()
+        var clean = String()
+        if self.multiline {
+            clean = s.copy()
+        } else {
+            for r in s.runes() {
+                if u32(r) != 10u32 and u32(r) != 13u32 {
+                    clean.push_str("{r}")
+                }
+            }
+        }
+        let before = self.text[0..lo]
+        let after = self.text[hi..n]
+        self.text = "{before}{clean}{after}"
+        let next_pos = lo + clean.len()
+        self.anchor = next_pos
+        self.cursor = next_pos
+        self.marked_start = none
+        self.marked_end = none
+    }
+
+    pub fn set_marked_text(mut self, s: String) {
+        if self.read_only {
+            return
+        }
+        var clean = String()
+        if self.multiline {
+            clean = s.copy()
+        } else {
+            for r in s.runes() {
+                if u32(r) != 10u32 and u32(r) != 13u32 {
+                    clean.push_str("{r}")
+                }
+            }
+        }
+        if self.marked_start == none {
+            self.push_undo()
+            self.last_edit_kind = String()
+        }
+        let start = self.marked_start ?? self.selection_range().0
+        let end = self.marked_end ?? self.selection_range().1
+        let before = self.text[0..start]
+        let after = self.text[end..self.text.len()]
+        self.text = "{before}{clean}{after}"
+        let new_end = start + clean.len()
+        if clean.len() == 0 {
+            self.marked_start = none
+            self.marked_end = none
+        } else {
+            self.marked_start = some(start)
+            self.marked_end = some(new_end)
+        }
+        self.anchor = new_end
+        self.cursor = new_end
+    }
+
+    /// Replaces an explicit UTF-8 byte range `[start, end)` with marked IME composition text `s`.
+    pub fn set_marked_text_in_range(mut self, start: usize, end: usize, s: String, sel_start_rel: usize? = none, sel_end_rel: usize? = none) {
+        if self.read_only {
+            return
+        }
+        var clean = String()
+        if self.multiline {
+            clean = s.copy()
+        } else {
+            for r in s.runes() {
+                if u32(r) != 10u32 and u32(r) != 13u32 {
+                    clean.push_str("{r}")
+                }
+            }
+        }
+        if self.marked_start == none {
+            self.push_undo()
+            self.last_edit_kind = String()
+        }
+        let n = self.text.len()
+        let lo = if start <= n { start } else { n }
+        let hi = if end <= n and end >= lo { end } else { lo }
+        let before = self.text[0..lo]
+        let after = self.text[hi..n]
+        self.text = "{before}{clean}{after}"
+        let new_end = lo + clean.len()
+        if clean.len() == 0 {
+            self.marked_start = none
+            self.marked_end = none
+            self.anchor = lo
+            self.cursor = lo
+            return
+        }
+        self.marked_start = some(lo)
+        self.marked_end = some(new_end)
+        if let ss = sel_start_rel {
+            let se = sel_end_rel ?? ss
+            let c_lo = lo + (if ss <= clean.len() { ss } else { clean.len() })
+            let c_hi = lo + (if se <= clean.len() and se >= ss { se } else { clean.len() })
+            self.anchor = c_lo
+            self.cursor = c_hi
+        } else {
+            self.anchor = new_end
+            self.cursor = new_end
+        }
+    }
+
+    /// Returns the displayed prefix text on the cursor's current line (handling secure `•` bullets and multiline `\n`).
+    pub fn caret_line_prefix_display(self) -> String {
+        if self.text.len() == 0 {
+            return String()
+        }
+        let c = if self.cursor <= self.text.len() { self.cursor } else { self.text.len() }
+        if self.secure {
+            var runes: usize = 0usize
+            for _r in self.text[0..c].runes() {
+                runes += 1usize
+            }
+            var out = String()
+            for _i in 0usize..runes {
+                out.push_str("•")
+            }
+            return out
+        }
+        let bytes = self.text.to_bytes()
+        var line_start: usize = 0usize
+        var i: usize = 0usize
+        while i < c {
+            if bytes[i] == 10u8 {
+                line_start = i + 1usize
+            }
+            i += 1usize
+        }
+        return self.text[line_start..c].copy()
+    }
+
+    pub fn unmark_text(mut self) {
+        self.marked_start = none
+        self.marked_end = none
+    }
+
+    pub fn backspace(mut self) {
+        if self.read_only {
+            return
+        }
+        self.last_edit_kind = String()
+        self.marked_start = none
+        self.marked_end = none
+        if self.has_selection() {
+            self.push_undo()
+            let (a, b) = self.selection_range()
+            self.text = "{self.text[0..a]}{self.text[b..self.text.len()]}"
+            self.anchor = a
+            self.cursor = a
+            return
+        }
+        if self.cursor == 0 {
+            return
+        }
+        self.push_undo()
+        let prev = self.prev_rune_boundary(self.cursor)
+        self.text = "{self.text[0..prev]}{self.text[self.cursor..self.text.len()]}"
+        self.anchor = prev
+        self.cursor = prev
+    }
+
+    fn is_word_byte(b: u8) -> bool {
+        return (b >= 48u8 and b <= 57u8) or (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or b == 95u8 or b >= 128u8
+    }
+
+    pub fn prev_word_boundary(self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0usize
+        }
+        let bytes = self.text.to_bytes()
+        var p = self.prev_rune_boundary(pos)
+        while p > 0 and not TextEditModel.is_word_byte(bytes[p]) {
+            p = self.prev_rune_boundary(p)
+        }
+        while p > 0 {
+            let prev = self.prev_rune_boundary(p)
+            if not TextEditModel.is_word_byte(bytes[prev]) {
+                break
+            }
+            p = prev
+        }
+        return p
+    }
+
+    pub fn next_word_boundary(self, pos: usize) -> usize {
+        let bytes = self.text.to_bytes()
+        if pos >= bytes.len() {
+            return bytes.len()
+        }
+        var p = pos
+        while p < bytes.len() and TextEditModel.is_word_byte(bytes[p]) {
+            p = self.next_rune_boundary(p)
+        }
+        while p < bytes.len() and not TextEditModel.is_word_byte(bytes[p]) {
+            p = self.next_rune_boundary(p)
+        }
+        return p
+    }
+
+    pub fn move_word_left(mut self, extend_selection: bool = false) {
+        self.last_edit_kind = String()
+        let next = self.prev_word_boundary(self.cursor)
+        self.cursor = next
+        if not extend_selection {
+            self.anchor = next
+        }
+    }
+
+    pub fn move_word_right(mut self, extend_selection: bool = false) {
+        self.last_edit_kind = String()
+        let next = self.next_word_boundary(self.cursor)
+        self.cursor = next
+        if not extend_selection {
+            self.anchor = next
+        }
+    }
+
+    pub fn delete_word_backward(mut self) {
+        if self.read_only {
+            return
+        }
+        if self.has_selection() {
+            self.backspace()
+            return
+        }
+        if self.cursor == 0 {
+            return
+        }
+        self.last_edit_kind = String()
+        self.marked_start = none
+        self.marked_end = none
+        self.push_undo()
+        let prev = self.prev_word_boundary(self.cursor)
+        self.text = "{self.text[0..prev]}{self.text[self.cursor..self.text.len()]}"
+        self.anchor = prev
+        self.cursor = prev
+    }
+
+    pub fn delete_word_forward(mut self) {
+        if self.read_only {
+            return
+        }
+        if self.has_selection() {
+            self.backspace()
+            return
+        }
+        if self.cursor >= self.text.len() {
+            return
+        }
+        self.last_edit_kind = String()
+        self.marked_start = none
+        self.marked_end = none
+        self.push_undo()
+        let next = self.next_word_boundary(self.cursor)
+        self.text = "{self.text[0..self.cursor]}{self.text[next..self.text.len()]}"
+    }
+
+    pub fn delete_forward(mut self) {
+        if self.read_only {
+            return
+        }
+        if self.has_selection() {
+            self.backspace()
+            return
+        }
+        if self.cursor >= self.text.len() {
+            return
+        }
+        self.marked_start = none
+        self.marked_end = none
+        self.push_undo()
+        let next = self.next_rune_boundary(self.cursor)
+        self.text = "{self.text[0..self.cursor]}{self.text[next..self.text.len()]}"
+    }
+
+    pub fn select_all(mut self) {
+        self.anchor = 0usize
+        self.cursor = self.text.len()
+    }
+
+    pub fn move_left(mut self, extend_selection: bool = false) {
+        if not extend_selection and self.has_selection() {
+            let (a, _b) = self.selection_range()
+            self.anchor = a
+            self.cursor = a
+            return
+        }
+        let next = self.prev_rune_boundary(self.cursor)
+        self.cursor = next
+        if not extend_selection {
+            self.anchor = next
+        }
+    }
+
+    pub fn move_right(mut self, extend_selection: bool = false) {
+        if not extend_selection and self.has_selection() {
+            let (_a, b) = self.selection_range()
+            self.anchor = b
+            self.cursor = b
+            return
+        }
+        let next = self.next_rune_boundary(self.cursor)
+        self.cursor = next
+        if not extend_selection {
+            self.anchor = next
+        }
+    }
+
+    pub fn move_home(mut self, extend_selection: bool = false) {
+        if self.multiline and self.cursor > 0usize {
+            let bytes = self.text.to_bytes()
+            var p = if self.cursor <= bytes.len() { self.cursor } else { bytes.len() }
+            while p > 0usize and bytes[p - 1usize] != 10u8 {
+                p -= 1usize
+            }
+            self.cursor = p
+        } else {
+            self.cursor = 0usize
+        }
+        if not extend_selection {
+            self.anchor = self.cursor
+        }
+    }
+
+    pub fn move_end(mut self, extend_selection: bool = false) {
+        if self.multiline {
+            let bytes = self.text.to_bytes()
+            var p = if self.cursor <= bytes.len() { self.cursor } else { bytes.len() }
+            while p < bytes.len() and bytes[p] != 10u8 {
+                p += 1usize
+            }
+            self.cursor = p
+        } else {
+            self.cursor = self.text.len()
+        }
+        if not extend_selection {
+            self.anchor = self.cursor
+        }
+    }
+
+    pub fn move_up(mut self, extend_selection: bool = false) {
+        if not self.multiline {
+            self.move_home(extend_selection)
+            return
+        }
+        let (target_line, target_col) = self.cursor_line_and_col()
+        if target_line == 0usize {
+            self.move_home(extend_selection)
+            return
+        }
+        let dest_line = target_line - 1usize
+        var cur_line: usize = 0usize
+        var cur_col: usize = 0usize
+        var byte_pos: usize = 0usize
+        var chosen: usize = 0usize
+        for r in self.text.runes() {
+            if cur_line == dest_line and cur_col <= target_col {
+                chosen = byte_pos
+            }
+            let rlen = "{r}".len()
+            byte_pos += rlen
+            if u32(r) == 10u32 {
+                if cur_line == dest_line {
+                    break
+                }
+                cur_line += 1usize
+                cur_col = 0usize
+            } else {
+                cur_col += 1usize
+                if cur_line == dest_line and cur_col <= target_col {
+                    chosen = byte_pos
+                }
+            }
+        }
+        self.cursor = chosen
+        if not extend_selection {
+            self.anchor = chosen
+        }
+    }
+
+    pub fn move_down(mut self, extend_selection: bool = false) {
+        if not self.multiline {
+            self.move_end(extend_selection)
+            return
+        }
+        let (target_line, target_col) = self.cursor_line_and_col()
+        let dest_line = target_line + 1usize
+        var cur_line: usize = 0usize
+        var cur_col: usize = 0usize
+        var byte_pos: usize = 0usize
+        var found = false
+        var chosen: usize = self.text.len()
+        for r in self.text.runes() {
+            if cur_line == dest_line and not found {
+                found = true
+                chosen = byte_pos
+            }
+            if cur_line == dest_line and cur_col <= target_col {
+                chosen = byte_pos
+            }
+            let rlen = "{r}".len()
+            byte_pos += rlen
+            if u32(r) == 10u32 {
+                if cur_line == dest_line {
+                    break
+                }
+                cur_line += 1usize
+                cur_col = 0usize
+            } else {
+                cur_col += 1usize
+                if cur_line == dest_line and cur_col <= target_col {
+                    chosen = byte_pos
+                }
+            }
+        }
+        if not found {
+            chosen = self.text.len()
+        }
+        self.cursor = chosen
+        if not extend_selection {
+            self.anchor = chosen
+        }
+    }
+
+    pub fn undo(mut self) -> bool {
+        let snap = self.undo_stack.pop() else {
+            return false
+        }
+        self.redo_stack.push(EditSnapshot {
+            text: self.text.copy(),
+            anchor: self.anchor,
+            cursor: self.cursor,
+        })
+        self.text = snap.text
+        self.anchor = snap.anchor
+        self.cursor = snap.cursor
+        self.marked_start = none
+        self.marked_end = none
+        return true
+    }
+
+    pub fn redo(mut self) -> bool {
+        let snap = self.redo_stack.pop() else {
+            return false
+        }
+        self.undo_stack.push(EditSnapshot {
+            text: self.text.copy(),
+            anchor: self.anchor,
+            cursor: self.cursor,
+        })
+        self.text = snap.text
+        self.anchor = snap.anchor
+        self.cursor = snap.cursor
+        self.marked_start = none
+        self.marked_end = none
+        return true
+    }
+}
+
+@test
+fn test_text_edit_model_full() {
+    var m = TextEditModel.new("hello")
+    m.insert_text(" world")
+    assert(m.text == "hello world")
+    m.move_left(true)
+    m.move_left(true)
+    assert(m.selected_text() == "ld")
+    m.backspace()
+    assert(m.text == "hello wor")
+    assert(m.undo())
+    assert(m.text == "hello world")
+    assert(m.redo())
+    assert(m.text == "hello wor")
+
+    // Word movement and deletion
+    m.move_word_left()
+    assert(m.cursor == 6usize)
+    m.move_word_right(true)
+    assert(m.selected_text() == "wor")
+    m.move_end()
+    m.delete_word_backward()
+    assert(m.text == "hello ")
+
+    // Undo burst grouping for single-char typing
+    m.insert_text("c")
+    m.insert_text("a")
+    m.insert_text("l")
+    m.insert_text("x")
+    assert(m.text == "hello calx")
+    assert(m.undo())
+    assert(m.text == "hello ")
+
+    // IME marked text -> commit MUST replace marked span (not duplicate!) and preserve undo
+    m.set_marked_text("にほん")
+    assert(m.text == "hello にほん")
+    m.insert_text("日本")
+    assert(m.text == "hello 日本")
+    assert(m.marked_start == none and m.marked_end == none)
+    let (line_i, col_r) = m.cursor_line_and_col()
+    assert(line_i == 0usize and col_r == 8usize)
+
+    // Multiline up/down navigation & copy/cut
+    var multi = TextEditModel.new("first line\n日本語ab", "", true)
+    let (ml, mc) = multi.cursor_line_and_col()
+    assert(ml == 1usize and mc == 5usize)
+    multi.move_up()
+    let (ul, uc) = multi.cursor_line_and_col()
+    assert(ul == 0usize and uc == 5usize)
+    multi.move_down()
+    let (dl, dc) = multi.cursor_line_and_col()
+    assert(dl == 1usize and dc == 5usize)
+
+    m.secure = true
+    assert(m.rune_count() == 8)
+    assert(m.copy_selection() == "")
+}

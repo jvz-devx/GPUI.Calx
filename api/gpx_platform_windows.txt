@@ -1,0 +1,22 @@
+# Public API snapshot for gpx_platform_windows
+
+## gpx_platform_windows.calx
+pub fn key_name_from_win32_vk(vk: u32) -> String
+pub fn keystroke_from_win32(vk: u32, ctrl: bool, alt: bool, shift: bool, win_key: bool, ch: String = "") -> Keystroke
+pub fn dpi_to_scale(dpi: u32) -> f32
+pub fn uia_control_type_id(role: AccessibilityRole) -> i32
+pub fn default_windows_renderer(req: DesktopRendererRequest) -> DesktopRendererRequest
+pub fn scrollbar_settings_from_windows(dynamic_scrollbars: bool) -> ScrollbarSettings
+pub fn build_windows_accesskit_summary(tree: AccessibilityTree) -> String
+pub fn windows_host_info() -> CrossHostInfo
+pub fn windows_clipboard_write(text: String) ! String
+pub fn windows_clipboard_read() -> String ! String
+pub struct WindowsTextSystem
+pub fn create() -> WindowsTextSystem
+pub fn font_face_count(self) -> u32
+pub struct WindowsDesktopHost<V: View>
+pub fn open(
+pub fn open_with_cx(
+pub fn draw_wgpu_frame(mut self, clear: Rgba? = none) -> SoftwarePixels ! String
+pub fn accesskit_summary(self) -> String
+pub fn run_live_window(self: own WindowsDesktopHost<V>, title: String, max_frames: u32 = 0u32, visible: bool = true) -> CrossWindowRunSummary ! String

@@ -1,0 +1,94 @@
+/// Action interface, ActionRegistry, and typed action dispatch payloads.
+
+pub interface Action {
+    fn action_name(self) -> String
+    fn action_payload(self) -> String {
+        return String()
+    }
+}
+
+pub struct NamedAction {
+    pub name: String
+    pub payload: String
+}
+
+impl NamedAction {
+    pub fn new(name: String, payload: String = String()) -> NamedAction {
+        return NamedAction { name: name.copy(), payload: payload.copy() }
+    }
+}
+
+impl Action for NamedAction {
+    fn action_name(self) -> String {
+        return self.name.copy()
+    }
+
+    fn action_payload(self) -> String {
+        return self.payload.copy()
+    }
+}
+
+pub struct ActionDescriptor {
+    pub name: String
+    pub deprecated_aliases: List<String>
+    pub documentation: String
+}
+
+pub struct ActionRegistry {
+    actions: Map<String, ActionDescriptor>
+    aliases: Map<String, String>
+}
+
+impl ActionRegistry {
+    pub fn new() -> ActionRegistry {
+        return ActionRegistry {
+            actions: Map<String, ActionDescriptor>(),
+            aliases: Map<String, String>(),
+        }
+    }
+
+    pub fn register(mut self, name: String, documentation: String = String()) {
+        self.actions.insert(name.copy(), ActionDescriptor {
+            name: name.copy(),
+            deprecated_aliases: List<String>(),
+            documentation: documentation.copy(),
+        })
+    }
+
+    pub fn register_alias(mut self, alias: String, canonical_name: String) {
+        self.aliases.insert(alias.copy(), canonical_name.copy())
+        if let desc = mut self.actions.find(canonical_name) {
+            desc.deprecated_aliases.push(alias.copy())
+        }
+    }
+
+    pub fn resolve_name(self, name: String) -> String {
+        if let target = self.aliases.find(name) {
+            return target.copy()
+        }
+        return name.copy()
+    }
+
+    pub fn is_registered(self, name: String) -> bool {
+        let canonical = self.resolve_name(name)
+        return self.actions.contains(canonical)
+    }
+
+    pub fn all_names(self) -> List<String> {
+        var out = List<String>()
+        for (k, _v) in self.actions {
+            out.push(k.copy())
+        }
+        return out
+    }
+}
+
+@test
+fn test_action_registry() {
+    var reg = ActionRegistry.new()
+    reg.register("counter::Increment", "Increments the counter")
+    reg.register_alias("Increment", "counter::Increment")
+    assert(reg.is_registered("counter::Increment"))
+    assert(reg.resolve_name("Increment") == "counter::Increment")
+    assert(reg.is_registered("Increment"))
+}

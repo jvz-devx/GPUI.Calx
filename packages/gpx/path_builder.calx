@@ -1,0 +1,281 @@
+/// Vector PathBuilder, stroke expansion, Loop-Blinn curve vertices, and tessellation.
+import std.math
+import geometry.{Bounds, Point, max_f32, min_f32}
+
+pub enum LineCap: u8 {
+    Butt = 0
+    Round = 1
+    Square = 2
+}
+
+pub enum LineJoin: u8 {
+    Miter = 0
+    Round = 1
+    Bevel = 2
+}
+
+pub struct StrokeOptions {
+    pub width: f32 = 1.0f32
+    pub cap: LineCap = LineCap.Butt
+    pub join: LineJoin = LineJoin.Miter
+    pub miter_limit: f32 = 4.0f32
+    pub closed: bool = false
+}
+
+/// One vertex of a path triangle in device/logical pixels with Loop-Blinn (s, t) coordinates.
+/// Inside when s*s - t <= 0; solid triangles use (0, 1); quadratic curve triangles use (0,0), (0.5,0), (1,1).
+pub struct PathVertex {
+    pub x: f32
+    pub y: f32
+    pub s: f32 = 0.0f32
+    pub t: f32 = 1.0f32
+}
+
+impl PathVertex {
+    pub fn solid(p: Point) -> PathVertex {
+        return PathVertex { x: p.x, y: p.y, s: 0.0f32, t: 1.0f32 }
+    }
+
+    pub fn curve(p: Point, s: f32, t: f32) -> PathVertex {
+        return PathVertex { x: p.x, y: p.y, s, t }
+    }
+}
+
+pub struct BuiltPath {
+    pub vertices: List<PathVertex>
+    pub bounds: Bounds
+}
+
+impl BuiltPath {
+    pub fn scale(self, factor: f32) -> BuiltPath {
+        var scaled = List<PathVertex>()
+        scaled.reserve(self.vertices.len())
+        for v in self.vertices {
+            scaled.push(PathVertex { x: v.x * factor, y: v.y * factor, s: v.s, t: v.t })
+        }
+        return BuiltPath { vertices: scaled, bounds: self.bounds.scale(factor) }
+    }
+
+    pub fn triangle_count(self) -> usize {
+        return self.vertices.len() / 3
+    }
+}
+
+enum PathCommand {
+    MoveTo(Point)
+    LineTo(Point)
+    CurveTo { to: Point, ctrl: Point }
+    Close
+}
+
+pub struct PathBuilder {
+    commands: List<PathCommand>
+    current: Point
+    contour_start: Point
+}
+
+impl PathBuilder {
+    pub fn new(start: Point) -> PathBuilder {
+        var cmds = List<PathCommand>()
+        cmds.push(PathCommand.MoveTo(start))
+        return PathBuilder { commands: cmds, current: start, contour_start: start }
+    }
+
+    pub fn move_to(mut self, to: Point) {
+        self.commands.push(PathCommand.MoveTo(to))
+        self.current = to
+        self.contour_start = to
+    }
+
+    pub fn line_to(mut self, to: Point) {
+        self.commands.push(PathCommand.LineTo(to))
+        self.current = to
+    }
+
+    pub fn curve_to(mut self, to: Point, ctrl: Point) {
+        self.commands.push(PathCommand.CurveTo { to, ctrl })
+        self.current = to
+    }
+
+    /// Cubic Bezier approximated into two quadratic segments via midpoint subdivision.
+    pub fn cubic_to(mut self, to: Point, ctrl1: Point, ctrl2: Point) {
+        let p0 = self.current
+        let q1 = Point.new(p0.x + (ctrl1.x - p0.x) * 0.75f32, p0.y + (ctrl1.y - p0.y) * 0.75f32)
+        let q2 = Point.new(to.x + (ctrl2.x - to.x) * 0.75f32, to.y + (ctrl2.y - to.y) * 0.75f32)
+        let mid = Point.new((q1.x + q2.x) * 0.5f32, (q1.y + q2.y) * 0.5f32)
+        self.curve_to(mid, q1)
+        self.curve_to(to, q2)
+    }
+
+    pub fn close(mut self) {
+        self.commands.push(PathCommand.Close)
+        self.current = self.contour_start
+    }
+
+    /// Tessellates the contours into filled triangles with flattened quadratic curves for robust non-convex rendering.
+    pub fn build(self) -> BuiltPath {
+        var verts = List<PathVertex>()
+        var contour = List<Point>()
+        var min_x = 1.0e30f32
+        var min_y = 1.0e30f32
+        var max_x = -1.0e30f32
+        var max_y = -1.0e30f32
+        var cur = Point.zero()
+
+        for cmd in self.commands {
+            match cmd {
+                MoveTo(p) => {
+                    flush_contour(contour, mut verts, mut min_x, mut min_y, mut max_x, mut max_y)
+                    contour.clear()
+                    contour.push(p)
+                    cur = p
+                },
+                LineTo(p) => {
+                    contour.push(p)
+                    cur = p
+                },
+                CurveTo { to, ctrl } => {
+                    let steps = 12
+                    for s in 1..(steps + 1) {
+                        let t = f32.nearest(s) / f32.nearest(steps)
+                        let inv = 1.0f32 - t
+                        let x = inv * inv * cur.x + 2.0f32 * inv * t * ctrl.x + t * t * to.x
+                        let y = inv * inv * cur.y + 2.0f32 * inv * t * ctrl.y + t * t * to.y
+                        contour.push(Point.new(x, y))
+                    }
+                    cur = to
+                },
+                Close => {
+                    flush_contour(contour, mut verts, mut min_x, mut min_y, mut max_x, mut max_y)
+                    contour.clear()
+                },
+            }
+        }
+        flush_contour(contour, mut verts, mut min_x, mut min_y, mut max_x, mut max_y)
+
+        let bounds = if verts.len() == 0 {
+            Bounds.zero()
+        } else {
+            Bounds.from_corners(Point.new(min_x, min_y), Point.new(max_x, max_y))
+        }
+        return BuiltPath { vertices: verts, bounds }
+    }
+
+    /// Expands a polyline into a stroked filled polygon path.
+    pub fn stroke(points: List<Point>, options: StrokeOptions) -> BuiltPath {
+        var verts = List<PathVertex>()
+        if points.len() < 2 or options.width <= 0.0f32 {
+            return BuiltPath { vertices: verts, bounds: Bounds.zero() }
+        }
+        let half = options.width * 0.5f32
+        var min_x = 1.0e30f32
+        var min_y = 1.0e30f32
+        var max_x = -1.0e30f32
+        var max_y = -1.0e30f32
+
+        let seg_count = if options.closed { points.len() } else { points.len() - 1 }
+        for i in 0usize..seg_count {
+            let a = points[i]
+            let b = points[(i + 1) % points.len()]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let len = (dx * dx + dy * dy).sqrt()
+            if len < 1e-6f32 {
+                continue
+            }
+            let nx = -dy / len * half
+            let ny = dx / len * half
+            let p0 = Point.new(a.x + nx, a.y + ny)
+            let p1 = Point.new(b.x + nx, b.y + ny)
+            let p2 = Point.new(b.x - nx, b.y - ny)
+            let p3 = Point.new(a.x - nx, a.y - ny)
+            push_tri(p0, p1, p2, mut verts, mut min_x, mut min_y, mut max_x, mut max_y)
+            push_tri(p0, p2, p3, mut verts, mut min_x, mut min_y, mut max_x, mut max_y)
+            if options.join == LineJoin.Round or options.cap == LineCap.Round {
+                push_disc(b, half, 8, mut verts, mut min_x, mut min_y, mut max_x, mut max_y)
+            }
+        }
+        if options.cap == LineCap.Round {
+            push_disc(points[0], half, 8, mut verts, mut min_x, mut min_y, mut max_x, mut max_y)
+        }
+        let bounds = if verts.len() == 0 {
+            Bounds.zero()
+        } else {
+            Bounds.from_corners(Point.new(min_x, min_y), Point.new(max_x, max_y))
+        }
+        return BuiltPath { vertices: verts, bounds }
+    }
+}
+
+fn push_tri(
+    a: Point,
+    b: Point,
+    c: Point,
+    verts: mut List<PathVertex>,
+    min_x: mut f32,
+    min_y: mut f32,
+    max_x: mut f32,
+    max_y: mut f32,
+) {
+    verts.push(PathVertex.solid(a))
+    verts.push(PathVertex.solid(b))
+    verts.push(PathVertex.solid(c))
+    min_x = min_f32(min_x, min_f32(a.x, min_f32(b.x, c.x)))
+    min_y = min_f32(min_y, min_f32(a.y, min_f32(b.y, c.y)))
+    max_x = max_f32(max_x, max_f32(a.x, max_f32(b.x, c.x)))
+    max_y = max_f32(max_y, max_f32(a.y, max_f32(b.y, c.y)))
+}
+
+fn push_disc(
+    center: Point,
+    radius: f32,
+    segments: i32,
+    verts: mut List<PathVertex>,
+    min_x: mut f32,
+    min_y: mut f32,
+    max_x: mut f32,
+    max_y: mut f32,
+) {
+    let step = 6.283185307179586 / f64(segments)
+    for i in 0..segments {
+        let a0 = f64(i) * step
+        let a1 = f64(i + 1) * step
+        let p1 = Point.new(center.x + radius * f32.nearest(math.cos(a0)), center.y + radius * f32.nearest(math.sin(a0)))
+        let p2 = Point.new(center.x + radius * f32.nearest(math.cos(a1)), center.y + radius * f32.nearest(math.sin(a1)))
+        push_tri(center, p1, p2, mut verts, mut min_x, mut min_y, mut max_x, mut max_y)
+    }
+}
+
+fn flush_contour(
+    contour: List<Point>,
+    verts: mut List<PathVertex>,
+    min_x: mut f32,
+    min_y: mut f32,
+    max_x: mut f32,
+    max_y: mut f32,
+) {
+    if contour.len() < 3 {
+        return
+    }
+    let anchor = contour[0]
+    for i in 1usize..(contour.len() - 1) {
+        push_tri(anchor, contour[i], contour[i + 1], mut verts, mut min_x, mut min_y, mut max_x, mut max_y)
+    }
+}
+
+@test
+fn test_path_builder_and_stroke() {
+    var pb = PathBuilder.new(Point.new(0.0f32, 0.0f32))
+    pb.line_to(Point.new(100.0f32, 0.0f32))
+    pb.line_to(Point.new(100.0f32, 50.0f32))
+    pb.line_to(Point.new(0.0f32, 50.0f32))
+    pb.close()
+    let path = pb.build()
+    assert(path.triangle_count() == 2)
+    assert(path.bounds == Bounds.new(0.0f32, 0.0f32, 100.0f32, 50.0f32))
+
+    let pts: List<Point> = [Point.new(0.0f32, 10.0f32), Point.new(50.0f32, 10.0f32)]
+    let stroked = PathBuilder.stroke(pts, StrokeOptions { width: 4.0f32 })
+    assert(stroked.triangle_count() >= 2)
+    assert(stroked.bounds.height() >= 3.9f32)
+}

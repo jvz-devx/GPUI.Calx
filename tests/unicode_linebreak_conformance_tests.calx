@@ -1,0 +1,77 @@
+/// Official Unicode 17.0.0 UAX #14 LineBreakTest.txt conformance suite running directly in Calx.
+import std.fs
+import gpx.linebreak.{BREAK_NONE, opportunities_codepoints}
+
+fn parse_hex_u32(hex: String) -> u32 ! String {
+    var acc = 0u32
+    for b in hex.to_bytes() {
+        let d: u32 = if b >= b'0' and b <= b'9' {
+            u32(b - b'0')
+        } else if b >= b'a' and b <= b'f' {
+            u32(b - b'a') + 10u32
+        } else if b >= b'A' and b <= b'F' {
+            u32(b - b'A') + 10u32
+        } else {
+            fail "invalid hex char in '{hex}'"
+        }
+        acc = (acc << 4) | d
+    }
+    return acc
+}
+
+@test
+fn test_unicode_17_linebreak_conformance() ! String {
+    let ok(raw_opt) = fs.read_text("tests/fixtures/unicode/LineBreakTest.txt") else {
+        fail "failed to read LineBreakTest.txt"
+    }
+    let content = raw_opt else {
+        fail "LineBreakTest.txt not found"
+    }
+    var checked: usize = 0
+    var failures: usize = 0
+    for line in content.split("\n") {
+        let t = line.trim()
+        if t.len() == 0 or t.starts_with("#") {
+            continue
+        }
+        var cps = List<u32>()
+        var expected = List<bool>()
+        var expect_break_next = false
+        for tok in t.split(" ") {
+            let s = tok.trim()
+            if s.len() == 0 {
+                continue
+            }
+            if s == "×" {
+                expect_break_next = false
+            } else if s == "÷" {
+                expect_break_next = true
+            } else {
+                let cp = try parse_hex_u32(s)
+                if cps.len() > 0 {
+                    expected.push(expect_break_next)
+                }
+                cps.push(cp)
+            }
+        }
+        let actual = opportunities_codepoints(cps)
+        var line_ok = true
+        for i in 1usize..cps.len() {
+            let got = actual[i] != BREAK_NONE
+            let want = expected[i - 1]
+            if got != want {
+                line_ok = false
+                if failures < 5 {
+                    eprintln("UAX #14 mismatch on line '{t}' at index {i}: got={got}, want={want}")
+                }
+                failures += 1
+                break
+            }
+        }
+        if line_ok {
+            checked += 1
+        }
+    }
+    assert(checked > 1000, "expected thousands of UAX #14 conformance test vectors, checked={checked}")
+    assert(failures == 0, "UAX #14 conformance failures={failures} out of {checked + failures}")
+}

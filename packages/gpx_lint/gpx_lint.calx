@@ -1,0 +1,175 @@
+/// GPX static analyzer and architecture rule checker for Calx sources (ports Gpx.Analyzers + Gpx.Architecture.Analyzers).
+import gpx.keymap.{parse_keystrokes}
+
+pub enum LintSeverity: u8 {
+    Warning = 0
+    Error = 1
+}
+
+pub struct LintDiagnostic {
+    pub rule_id: String
+    pub severity: LintSeverity
+    pub file: String
+    pub line: usize
+    pub message: String
+}
+
+fn contains_call_token(line: String, token: String) -> bool {
+    let tlen = token.len()
+    let bytes = line.to_bytes()
+    var pos: usize = 0usize
+    while pos + tlen <= line.len() {
+        let slice = line[pos..line.len()]
+        let rel = slice.find(token) else { return false }
+        let hit = pos + rel
+        if hit == 0usize {
+            return true
+        }
+        let prev = bytes[hit - 1usize]
+        let is_ident = (prev >= 48u8 and prev <= 57u8) or (prev >= 65u8 and prev <= 90u8) or (prev >= 97u8 and prev <= 122u8) or prev == 95u8 or prev == 46u8
+        if not is_ident {
+            return true
+        }
+        pos = hit + 1usize
+    }
+    return false
+}
+
+/// Checks a single Calx source file against GPX correctness and architecture rules.
+pub fn lint_source(file_path: String, source: String) -> List<LintDiagnostic> {
+    var diags = List<LintDiagnostic>()
+    let lines = source.split("\n")
+    let is_core_gpx = file_path.contains("packages/gpx/")
+    var in_render_fn = false
+    var pending_container_line: usize = 0usize
+    var pending_container_has_id = false
+    var pending_container_interactive_line: usize = 0usize
+
+    for idx in 0usize..lines.len() {
+        let line_no = idx + 1usize
+        let line = lines[idx].trim()
+        if line.starts_with("//") {
+            continue
+        }
+        if line.starts_with("fn render(") or line.starts_with("pub fn render(") {
+            in_render_fn = true
+        } else if line.starts_with("fn ") or line.starts_with("pub fn ") or line.starts_with("unsafe fn ") or line.starts_with("pub unsafe fn ") {
+            in_render_fn = false
+        }
+
+        // GPX101: Architecture layer check — core `gpx` must never depend on platform, renderer, kit, or testing packages.
+        if is_core_gpx and line.starts_with("import ") {
+            if line.contains("gpx_platform_") or line.contains("gpx_kit") or line.contains("gpx_testing") or line.contains("gpx_renderer_") {
+                diags.push(LintDiagnostic {
+                    rule_id: String("GPX101"),
+                    severity: LintSeverity.Error,
+                    file: file_path.copy(),
+                    line: line_no,
+                    message: String("Core package `gpx` must not import higher-layer platform/kit/testing packages."),
+                })
+            }
+        }
+
+        // GPX001: Interactive `.on_click(` or `.overflow_y_scroll()` on a container builder (single-line or multi-line chain) without `.id(`.
+        // Deferred until the builder chain ends so `.on_click(...)\n.id(...)` does not false-positive!
+        let is_container = line.contains("Element.div()") or
+            contains_call_token(line, "div()") or
+            contains_call_token(line, "row(") or
+            contains_call_token(line, "col(") or
+            contains_call_token(line, "vstack(") or
+            contains_call_token(line, "hstack(")
+        if not line.starts_with(".") {
+            if pending_container_line > 0usize and pending_container_interactive_line > 0usize and not pending_container_has_id {
+                diags.push(LintDiagnostic {
+                    rule_id: String("GPX001"),
+                    severity: LintSeverity.Warning,
+                    file: file_path.copy(),
+                    line: pending_container_interactive_line,
+                    message: String("Interactive or scrollable container should set a stable `.id(...)`."),
+                })
+            }
+            pending_container_line = 0usize
+            pending_container_has_id = false
+            pending_container_interactive_line = 0usize
+        }
+        if is_container {
+            pending_container_line = line_no
+            pending_container_has_id = line.contains(".id(") or line.contains(".id_indexed(")
+            pending_container_interactive_line = 0usize
+        } else if line.starts_with(".") {
+            if line.contains(".id(") or line.contains(".id_indexed(") {
+                pending_container_has_id = true
+            }
+        }
+        let has_interactive_op = (is_container or line.starts_with(".")) and (line.contains(".on_click(") or line.contains(".overflow_y_scroll()"))
+        if has_interactive_op and pending_container_line > 0usize and pending_container_interactive_line == 0usize {
+            pending_container_interactive_line = line_no
+        }
+
+        // GPX005: Avoid mutating state or calling `.notify(` inside a render function.
+        if in_render_fn and (line.contains(".notify(") or line.contains("cx.write(") or line.contains("cx.update_entity(") or line.contains(".dirty = true")) {
+            diags.push(LintDiagnostic {
+                rule_id: String("GPX005"),
+                severity: LintSeverity.Error,
+                file: file_path.copy(),
+                line: line_no,
+                message: String("Do not mutate state or call `notify()` inside `render()`; mutate state inside event handlers instead."),
+            })
+        }
+
+        // GPX003: Validate literal keystrokes passed to `bind_key("...")`.
+        if let bind_pos = line.find("bind_key(\"") {
+            let start = bind_pos + 10usize
+            let rest = line[start..line.len()]
+            if let q_end = rest.find("\"") {
+                let spec = rest[0..q_end]
+                match parse_keystrokes(spec) {
+                    ok(_) => {},
+                    err(e) => {
+                        diags.push(LintDiagnostic {
+                            rule_id: String("GPX003"),
+                            severity: LintSeverity.Error,
+                            file: file_path.copy(),
+                            line: line_no,
+                            message: "Invalid keystroke syntax in bind_key(\"{spec}\"): {e}",
+                        })
+                    },
+                }
+            }
+        }
+    }
+    if pending_container_line > 0usize and pending_container_interactive_line > 0usize and not pending_container_has_id {
+        diags.push(LintDiagnostic {
+            rule_id: String("GPX001"),
+            severity: LintSeverity.Warning,
+            file: file_path.copy(),
+            line: pending_container_interactive_line,
+            message: String("Interactive or scrollable container should set a stable `.id(...)`."),
+        })
+    }
+    return diags
+}
+
+@test
+fn test_gpx_lint_rules() {
+    let div_expr = "Element.div()"
+    let click_expr = ".on_click(\"save\")"
+    let vstack_expr = "vstack([])"
+    let scroll_expr = ".overflow_y_scroll()"
+    let bad = "fn render() \{\n    app.notify(id)\n    let _ = {div_expr}{click_expr}\n    let _ = {vstack_expr}{scroll_expr}\n    _ = app.bind_key(\"bogusmod-x\", \"a\")\n\}\n"
+    let diags = lint_source("app.calx", bad)
+    assert(diags.len() == 4)
+    assert(diags[0].rule_id == "GPX005")
+    assert(diags[1].rule_id == "GPX001")
+    assert(diags[2].rule_id == "GPX001")
+    assert(diags[3].rule_id == "GPX003")
+
+    let arch_bad = "import gpx_platform_mac\n"
+    let arch_diags = lint_source("packages/gpx/bad.calx", arch_bad)
+    assert(arch_diags.len() == 1 and arch_diags[0].rule_id == "GPX101")
+
+    // Multi-line chain with `.id(...)` AFTER `.on_click(...)` and helper `fn render_helper()` must NOT false-positive!
+    let ok_src = "fn render_helper() \{\n    cx.notify()\n    let _ = {div_expr}\n        {click_expr}\n        .id(\"ok-btn\")\n\}\n"
+    let ok_diags = lint_source("app.calx", ok_src)
+    assert(ok_diags.len() == 0)
+}

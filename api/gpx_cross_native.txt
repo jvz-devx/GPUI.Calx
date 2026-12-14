@@ -1,0 +1,48 @@
+# Public API snapshot for gpx_cross_native
+
+## gpx_cross_native.calx
+pub struct CrossAxNodeInput
+pub struct CrossFrameResponse
+pub struct CrossHostInfo
+pub struct CrossWindowConfig
+pub struct CrossWindowRunSummary
+pub struct CrossFontMetrics
+pub struct CrossGlyphBitmap
+pub struct CrossGlyphBounds
+pub struct CrossShapedGlyph
+pub struct CrossShapedLine
+pub struct WgpuBatchIn
+pub struct WgpuFrameInput
+pub struct WgpuGpuInfo
+pub struct WgpuRenderedFrame
+pub enum CrossError
+pub enum CrossWindowEvent
+pub struct CrossTextEngine
+pub fn share(self) -> CrossTextEngine
+pub fn new() -> CrossTextEngine
+pub fn font_face_count(self) -> u32
+pub fn font_metrics(self, font_id: u32, font_size: f32) -> CrossFontMetrics
+pub fn glyph_advance(self, font_id: u32, glyph_id: u32, font_size: f32) -> f32
+pub fn glyph_for_char(self, font_id: u32, codepoint: u32) -> u32
+pub fn list_font_families(self, max_count: u32) -> List<String>
+pub fn raster_bounds(self, font_id: u32, glyph_id: u32, font_size: f32, cache_key_flags: u8) -> CrossGlyphBounds
+pub fn rasterize_glyph(self, font_id: u32, glyph_id: u32, font_size: f32, cache_key_flags: u8) -> CrossGlyphBitmap
+pub fn resolve_font(self, family: String, weight: u16, italic: bool) -> u32
+pub fn shape_line(self, text: String, family: String, font_size: f32, weight: u16, italic: bool) -> CrossShapedLine
+pub struct WgpuEngine
+pub fn share(self) -> WgpuEngine
+pub fn new(backend_choice: u8) -> WgpuEngine ! CrossError
+pub fn clear_atlases(self)
+pub fn device_generation(self) -> u64
+pub fn info(self) -> WgpuGpuInfo
+pub fn remove_atlas_page(self, kind: u8, page_index: u32)
+pub fn remove_surface(self, surface_id: u64)
+pub fn render_offscreen(self, frame: WgpuFrameInput) -> WgpuRenderedFrame ! CrossError
+pub fn upload_atlas_tile(self, kind: u8, page_index: u32, page_w: u32, page_h: u32, x: u32, y: u32, w: u32, h: u32, pixels: List<u8>)
+pub fn upload_surface(self, surface_id: u64, generation: u64, width: u32, height: u32, rgba: List<u8>)
+pub interface CrossWindowCallbacks
+pub fn build_accesskit_tree_summary(nodes: List<CrossAxNodeInput>, focus_id: u64) -> String
+pub fn cross_clipboard_read() -> String ! CrossError
+pub fn cross_clipboard_write(text: String) ! CrossError
+pub fn cross_host_info() -> CrossHostInfo
+pub fn run_cross_desktop_window(engine: WgpuEngine, config: CrossWindowConfig, callbacks: own dyn CrossWindowCallbacks) -> CrossWindowRunSummary ! CrossError

@@ -1,0 +1,231 @@
+/// Cross-platform DesktopApp launcher selecting host platform and running real native desktop windows (ports Gpx.Desktop).
+import std.env.{args, os, variable}
+import gpx.platform.{DesktopRendererRequest, RendererInfo}
+import gpx.view.{View, ViewCx}
+import gpx_platform_headless.{TestAppContext}
+import gpx_platform_linux.{LinuxDisplayServer, choose_display_server}
+import gpx_platform_mac.{MacDesktopHost}
+import gpx_platform_windows.{default_windows_renderer}
+import gpx_renderer_wgpu.{WgpuBackendChoice, WgpuRenderer, select_renderer_request}
+import gpx_renderer_wgpu.cross_host.{CrossDesktopHost}
+
+pub struct DesktopRuntimeConfig {
+    pub host_os: String
+    pub requested_renderer: DesktopRendererRequest
+    pub resolved_backend: String
+    pub linux_display: LinuxDisplayServer = LinuxDisplayServer.Headless
+}
+
+pub fn detect_desktop_config(default_req: DesktopRendererRequest = DesktopRendererRequest.Auto) -> DesktopRuntimeConfig {
+    let host = os()
+    let env_r = variable("GPX_RENDERER") ?? String()
+    let req = select_renderer_request(env_r, default_req)
+    var linux_ds = LinuxDisplayServer.Headless
+    var resolved = String("software")
+    if host == "macos" {
+        resolved = match req {
+            DesktopRendererRequest.CoreGraphics => String("macos:coregraphics"),
+            DesktopRendererRequest.Wgpu => String("macos:wgpu"),
+            DesktopRendererRequest.Software => String("software"),
+            _ => String("macos:metal"),
+        }
+    } else if host == "windows" {
+        let win_req = default_windows_renderer(req)
+        resolved = match win_req {
+            DesktopRendererRequest.Software => String("windows:software"),
+            DesktopRendererRequest.Direct3D11 => String("windows:wgpu"),
+            _ => String("windows:wgpu"),
+        }
+    } else if host == "linux" {
+        let wl = variable("WAYLAND_DISPLAY") ?? String()
+        let x11 = variable("DISPLAY") ?? String()
+        let ov = variable("GPX_LINUX_BACKEND") ?? String()
+        linux_ds = choose_display_server(wl, x11, ov)
+        resolved = match req {
+            DesktopRendererRequest.Wgpu => String("linux:wgpu"),
+            DesktopRendererRequest.Software => String("linux:software"),
+            _ => if linux_ds == LinuxDisplayServer.Wayland { String("linux:wayland") } else if linux_ds == LinuxDisplayServer.X11 { String("linux:x11") } else { String("headless") },
+        }
+    }
+    return DesktopRuntimeConfig {
+        host_os: host,
+        requested_renderer: req,
+        resolved_backend: resolved,
+        linux_display: linux_ds,
+    }
+}
+
+pub fn describe_runtime(cfg: DesktopRuntimeConfig) -> RendererInfo {
+    let is_sw = cfg.resolved_backend == "software" or cfg.resolved_backend == "linux:software" or cfg.resolved_backend == "windows:software"
+    let is_mac = cfg.resolved_backend == "macos:metal" or cfg.resolved_backend == "macos:coregraphics"
+    let is_wgpu = cfg.resolved_backend.ends_with(":wgpu") or cfg.resolved_backend == "linux:wayland" or cfg.resolved_backend == "linux:x11"
+    return RendererInfo {
+        backend_name: cfg.resolved_backend.copy(),
+        device_name: "host:{cfg.host_os}",
+        is_hardware: cfg.resolved_backend == "macos:metal" or is_wgpu,
+        supports_surfaces: is_mac or is_sw or is_wgpu,
+        supports_paths: is_mac or is_sw or is_wgpu,
+        supports_inset_shadows: is_mac or is_sw or is_wgpu,
+        supports_patterns: is_mac or is_sw or is_wgpu,
+    }
+}
+
+pub struct DesktopRunResult {
+    pub backend: String
+    pub frames_drawn: u64
+    pub primitives: usize
+}
+
+/// Application launcher driving native macOS AppKit/Metal, cross-platform wgpu/winit/cosmic-text, or CPU software rendering.
+/// Pass `--live` (or `GPX_LIVE=1`) to enter the blocking interactive window loop; default runs a smoke frame cycle and closes cleanly.
+pub struct DesktopApp {}
+
+impl DesktopApp {
+    fn wants_live_loop() -> bool {
+        if (variable("GPX_LIVE") ?? String()) == "1" {
+            return true
+        }
+        for a in args() {
+            if a == "--live" {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn run_software_fallback<V: View>(
+        view: own V,
+        cx: own ViewCx,
+        title: String,
+        width: f64,
+        height: f64,
+        resolved_backend: String,
+    ) -> DesktopRunResult {
+        let view_ref = view
+        var cx_mut = cx
+        var app_ctx = TestAppContext.new(f32.nearest(width), f32.nearest(height), 1.0f32)
+        _ = app_ctx.open_window(title)
+        cx_mut.states.begin_tracking()
+        let tree = view_ref.render(mut cx_mut)
+        cx_mut.last_tracked_reads = cx_mut.states.end_tracking()
+        for kb in cx_mut.take_pending_key_bindings() {
+            match app_ctx.app.bind_key(kb.spec, kb.action, kb.context) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+        for ps in cx_mut.take_pending_surfaces() {
+            app_ctx.app.windows[0].register_surface_pixels(ps.surface_id, ps.width, ps.height, ps.pixels)
+        }
+        cx_mut.clear_dirty_after_render()
+        app_ctx.draw(tree)
+        let _pixels = app_ctx.app.windows[0].capture_software_frame()
+        let prims = app_ctx.app.windows[0].scene.primitive_count()
+        let actual_backend = if resolved_backend == "software" or resolved_backend == "linux:software" or resolved_backend == "windows:software" {
+            String("software")
+        } else {
+            "software(fallback:{resolved_backend})"
+        }
+        return DesktopRunResult {
+            backend: actual_backend,
+            frames_drawn: 1u64,
+            primitives: prims,
+        }
+    }
+
+    pub fn run<V: View>(
+        view: own V,
+        title: String,
+        width: f64 = 800.0,
+        height: f64 = 600.0,
+        dark: bool = true,
+    ) -> DesktopRunResult {
+        return DesktopApp.run_with_cx(view, ViewCx.new(dark), title, width, height)
+    }
+
+    pub fn run_with_cx<V: View>(
+        view: own V,
+        cx: own ViewCx,
+        title: String,
+        width: f64 = 800.0,
+        height: f64 = 600.0,
+    ) -> DesktopRunResult {
+        let cfg = detect_desktop_config()
+        let is_mac_backend = cfg.resolved_backend == "macos:metal" or cfg.resolved_backend == "macos:coregraphics"
+        let wants_wgpu = cfg.resolved_backend.ends_with(":wgpu") or cfg.resolved_backend == "linux:wayland" or cfg.resolved_backend == "linux:x11"
+        if wants_wgpu {
+            let renderer = WgpuRenderer.new(WgpuBackendChoice.Auto)
+            if not renderer.native_loaded {
+                return DesktopApp.run_software_fallback(view, cx, title, width, height, cfg.resolved_backend)
+            }
+            let live = DesktopApp.wants_live_loop()
+            var chost = CrossDesktopHost.open_with_renderer(view, cx, renderer, title, width, height)
+            if live {
+                match chost.run_live_window(title, 0u32, true) {
+                    ok(summary) => {
+                        return DesktopRunResult {
+                            backend: summary.backend_name,
+                            frames_drawn: summary.frames_presented,
+                            primitives: 0usize,
+                        }
+                    },
+                    err(_) => {
+                        return DesktopRunResult {
+                            backend: "software(fallback:{cfg.resolved_backend})",
+                            frames_drawn: 0u64,
+                            primitives: 0usize,
+                        }
+                    },
+                }
+            }
+            match chost.draw_wgpu_frame() {
+                ok(_) => {
+                    let rinfo = chost.renderer.renderer_info()
+                    return DesktopRunResult {
+                        backend: rinfo.backend_name,
+                        frames_drawn: chost.frames_drawn,
+                        primitives: chost.app.windows[0].scene.primitive_count(),
+                    }
+                },
+                err(_) => {
+                    // Runtime GPU failure fallback: render the already-built scene on CPU software rasterizer.
+                    let _spx = chost.app.windows[0].capture_software_frame()
+                    return DesktopRunResult {
+                        backend: "software(fallback:{cfg.resolved_backend})",
+                        frames_drawn: if chost.frames_drawn > 0u64 { chost.frames_drawn } else { 1u64 },
+                        primitives: chost.app.windows[0].scene.primitive_count(),
+                    }
+                },
+            }
+        }
+        if not is_mac_backend {
+            return DesktopApp.run_software_fallback(view, cx, title, width, height, cfg.resolved_backend)
+        }
+        let live = DesktopApp.wants_live_loop()
+        let renderer_kind = if cfg.resolved_backend == "macos:coregraphics" { 1 } else { 0 }
+        var host = MacDesktopHost.open_with_cx(view, cx, title, width, height, not live, 0, renderer_kind)
+        if live {
+            host.run_loop()
+        } else {
+            _ = host.pump_events(0.01)
+            host.draw_frame()
+            _ = host.pump_events(0.01)
+            host.draw_frame()
+        }
+        let frames = host.frames_drawn
+        let prims = host.app.windows[0].scene.primitive_count()
+        host.close()
+        return DesktopRunResult {
+            backend: cfg.resolved_backend.copy(),
+            frames_drawn: frames,
+            primitives: prims,
+        }
+    }
+}
+
+@test
+fn test_desktop_config_detection() {
+    let cfg = detect_desktop_config()
+    assert(cfg.host_os.len() > 0)
+    assert(cfg.resolved_backend.len() > 0)
+}

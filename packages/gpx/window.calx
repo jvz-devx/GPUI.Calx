@@ -1,0 +1,2563 @@
+/// Window: 3-phase layout/prepaint/paint pipeline, view-reuse cache, hitboxes, input dispatch, focus, accessibility, and frame profiling.
+import accessibility.{AccessibilityAction, AccessibilityNode, AccessibilityRole, AccessibilityTree}
+import assets.{ImageSource, decode_image_bytes}
+import atlas.{AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, SoftwareAtlas}
+import color.{Rgba, rgb}
+import element.{ActionBinding, Element, ElementKind, STATE_STYLE_ACTIVE, STATE_STYLE_FOCUS_VISIBLE, STATE_STYLE_HOVER, UiCommand, compute_scrollbar_thumb}
+import focus.{FocusHandle, FocusId, WindowFocus}
+import geometry.{Bounds, Corners, Edges, IntBounds, IntSize, Point, Size, clamp_f32, max_f32, min_f32}
+import grid.{Length}
+import input.{DispatchNodeId, DispatchTree, Hitbox, HitboxBehavior, HitboxId, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput}
+import keymap.{KeyContext, KeyMatchResult, Keymap, Keystroke}
+import layout.{AvailableSpace, LayoutEngine, LayoutId}
+import path_builder.{BuiltPath, PathVertex}
+import platform.{PowerMode, RendererInfo, ScrollbarSettings, ThermalState, WindowAppearance, WindowOptions}
+import scene.{InsetShadow, MonochromeSprite, PolychromeSprite, PrimitiveKind, Quad, Scene, Shadow, SurfaceSprite, Underline}
+import software_raster.{SoftwarePixels, rasterize_scene_with_surfaces}
+import style.{Background, CursorStyle, DisplayMode, ObjectFit, Overflow, Style, StyleRefinement, Visibility}
+import surface.{SurfaceSource}
+import svg_raster.{rasterize_svg_rgba}
+import text_style.{Font, HighlightRange, StrikethroughStyle, TextAlign, TextStyle, TextRun, UnderlineStyle, WhiteSpace}
+import text_system.{FontId, FontMetrics, GlyphId, GlyphRasterParams, ShapedLine, TextSystem, WrappedLine, shape_line_simple, wrap_text}
+import transformation.{Transformation}
+
+pub struct WindowId {
+    pub id: u64 = 0u64
+}
+
+pub struct FrameProfile {
+    pub frame_number: u64 = 0u64
+    pub layout_nodes: usize = 0
+    pub primitives: usize = 0
+    pub batches: usize = 0
+    pub hitboxes: usize = 0
+    pub ax_nodes: usize = 0
+    pub reused_views: usize = 0
+    pub rendered_views: usize = 0
+    pub throttled_frames: u64 = 0u64
+}
+
+pub struct InteractiveRecord {
+    pub id_key: String
+    pub bounds: Bounds
+    pub hitbox_id: HitboxId
+    pub focus_id: u64? = none
+    pub disabled: bool = false
+    pub block_mouse: bool = false
+    pub cursor: CursorStyle = CursorStyle.Arrow
+    pub on_click_tag: String? = none
+    pub on_click_payload: String
+    pub on_mouse_down_tag: String? = none
+    pub on_mouse_move_tag: String? = none
+    pub on_scroll_tag: String? = none
+    pub actions: List<ActionBinding>
+    pub scrollable_x: bool = false
+    pub scrollable_y: bool = false
+    pub content_width: f32 = 0.0f32
+    pub content_height: f32 = 0.0f32
+    pub viewport_width: f32 = 0.0f32
+    pub viewport_height: f32 = 0.0f32
+}
+
+pub struct ViewCacheEntry {
+    pub key: String
+    pub version: u64
+    pub viewport_size: Size
+    pub scale_factor: f32 = 1.0f32
+    pub last_bounds: Bounds
+    pub hit_count: u64 = 0u64
+    pub cached_scene: Scene
+    pub cached_hitboxes: List<Hitbox>
+    pub cached_interactives: List<InteractiveRecord>
+    pub cached_interactive_disp_rel: List<i32>
+    pub cached_ax_nodes: List<AccessibilityNode>
+    pub cached_tab_stops: List<(u64, i32)>
+    pub cached_focus_ids: List<(u64, String)>
+    pub cached_dispatch_contexts: List<(i32, KeyContext?, u64?, List<String>)>
+    pub ax_base_index: i32 = -1
+    pub ax_parent_index: i32 = -1
+    pub cached_hovered_id: String? = none
+    pub cached_pressed_id: String? = none
+    pub cached_focused_id: u64? = none
+    pub cached_focus_visible: bool = false
+    pub atlas_generation: u64 = 0u64
+}
+
+struct DeferredEntry {
+    priority: i32
+    order: usize
+    el: Element
+    node_start: usize
+    inherited_text: TextStyle
+    clip_bounds: Bounds
+    scroll_shift: Point
+    parent_ax: i32
+}
+
+struct CachedWrappedText {
+    text: String
+    family: String
+    fs_q: i32
+    wrap_q: i32
+    weight_q: i32
+    style_u8: u8
+    clamp_q: i32
+    overflow_u8: u8
+    max_line_w: f32
+    line_count: usize
+    wrapped: WrappedLine
+}
+
+struct CachedGlyphSprite {
+    dx: f32
+    dy: f32
+    gw: f32
+    gh: f32
+    is_emoji: bool
+    tile: AtlasTile
+}
+
+struct CachedPaintedLineMeta {
+    align_dx_dev: f32
+    width_dev: f32
+    y_off_dev: f32
+}
+
+struct CachedPaintedText {
+    text: String
+    family: String
+    fs_q: i32
+    wrap_q: i32
+    weight_q: i32
+    style_u8: u8
+    clamp_q: i32
+    overflow_u8: u8
+    scale_q: i32
+    lh_q: i32
+    align_u8: u8
+    bounds_w_q: i32
+    atlas_gen: u64
+    lines_meta: List<CachedPaintedLineMeta>
+    glyphs: List<CachedGlyphSprite>
+    touched_textures: List<AtlasTextureId>
+}
+
+pub struct Window {
+    pub id: WindowId
+    pub title: String
+    pub size: Size
+    pub scale_factor: f32 = 1.0f32
+    pub rem_size: f32 = 16.0f32
+    pub active: bool = true
+    pub visible: bool = true
+    pub closed: bool = false
+    pub appearance: WindowAppearance = WindowAppearance.Dark
+    pub renderer_info: RendererInfo
+    pub scrollbar_settings: ScrollbarSettings = ScrollbarSettings()
+    pub clear_color: Rgba
+    pub scene: Scene
+    pub atlas: SoftwareAtlas
+    pub layout: LayoutEngine
+    pub ax_tree: AccessibilityTree
+    pub dispatch_tree: DispatchTree
+    pub focus: WindowFocus
+    pub hitboxes: List<Hitbox>
+    pub interactives: List<InteractiveRecord>
+    pub mouse_position: Point = Point()
+    pub hovered_id: String? = none
+    pub hovered_cursor: CursorStyle = CursorStyle.Arrow
+    pub pressed_id: String? = none
+    pub active_drag_id: String? = none
+    pub focused_element_id: String? = none
+    pub focus_id_to_element_id: Map<u64, String>
+    pub element_id_to_dispatch_node: Map<String, usize>
+    pub pending_keystrokes: List<Keystroke>
+    pub scroll_offsets: Map<String, Point>
+    pub view_cache: Map<String, ViewCacheEntry>
+    pub image_dims_cache: Map<String, IntSize>
+    wrapped_text_cache: Map<u64, CachedWrappedText>
+    painted_text_cache: Map<u64, CachedPaintedText>
+    glyph_bounds_cache: Map<u64, IntBounds>
+    pub surfaces: Map<u64, SoftwarePixels>
+    pub asset_loader: (fn(String) -> List<u8>?)? = none
+    layout_reused_keys: Set<String>
+    pub profile: FrameProfile = FrameProfile()
+    pub dirty: bool = true
+    pub next_focus_id: u64 = 1u64
+    pub next_hitbox_id: u64 = 1u64
+    pub last_frame_ns: i64 = -1_000_000_000i64
+    pub inactive_frame_interval_ns: i64? = some(33_333_333i64)
+    pub low_power_frame_interval_ns: i64? = some(33_333_333i64)
+    pub thermal_frame_interval_ns: i64? = some(16_666_667i64)
+    pub inspected_element_id: String? = none
+}
+
+impl Window {
+    pub fn new(id: u64, options: WindowOptions) -> Window {
+        return Window {
+            id: WindowId { id },
+            title: options.title.copy(),
+            size: options.size,
+            scale_factor: options.scale_factor,
+            rem_size: 16.0f32,
+            active: options.focus,
+            visible: options.show,
+            closed: false,
+            appearance: WindowAppearance.Dark,
+            renderer_info: RendererInfo.software(),
+            scrollbar_settings: ScrollbarSettings(),
+            clear_color: options.clear_color,
+            scene: Scene.new(),
+            atlas: SoftwareAtlas.new(1024),
+            layout: LayoutEngine.new(16.0f32),
+            ax_tree: AccessibilityTree.new(),
+            dispatch_tree: DispatchTree.new(),
+            focus: WindowFocus.new(),
+            hitboxes: List<Hitbox>(),
+            interactives: List<InteractiveRecord>(),
+            mouse_position: Point.zero(),
+            hovered_id: none,
+            hovered_cursor: CursorStyle.Arrow,
+            pressed_id: none,
+            active_drag_id: none,
+            focused_element_id: none,
+            focus_id_to_element_id: Map<u64, String>(),
+            element_id_to_dispatch_node: Map<String, usize>(),
+            pending_keystrokes: List<Keystroke>(),
+            scroll_offsets: Map<String, Point>(),
+            view_cache: Map<String, ViewCacheEntry>(),
+            image_dims_cache: Map<String, IntSize>(),
+            wrapped_text_cache: Map<u64, CachedWrappedText>(),
+            painted_text_cache: Map<u64, CachedPaintedText>(),
+            glyph_bounds_cache: Map<u64, IntBounds>(),
+            surfaces: Map<u64, SoftwarePixels>(),
+            asset_loader: none,
+            layout_reused_keys: Set<String>(),
+            profile: FrameProfile(),
+            dirty: true,
+            next_focus_id: 1u64,
+            next_hitbox_id: 1u64,
+            last_frame_ns: -1_000_000_000i64,
+            inactive_frame_interval_ns: options.inactive_frame_interval_ns,
+            low_power_frame_interval_ns: options.low_power_frame_interval_ns,
+            thermal_frame_interval_ns: options.thermal_frame_interval_ns,
+            inspected_element_id: none,
+        }
+    }
+
+    pub fn new_focus_handle(mut self, tab_stop: bool = false) -> FocusHandle {
+        let fid = self.next_focus_id
+        self.next_focus_id += 1u64
+        return FocusHandle { id: FocusId { id: fid }, tab_stop, tab_index: 0 }
+    }
+
+    pub fn focus_handle(mut self, handle: FocusHandle, keyboard: bool = false) {
+        self.focus.focus(handle.id, keyboard)
+        self.dirty = true
+    }
+
+    pub fn blur(mut self) {
+        self.focus.blur()
+        self.dirty = true
+    }
+
+    pub fn resize(mut self, width: f32, height: f32, scale: f32 = 1.0f32) {
+        self.size = Size.new(width, height)
+        self.scale_factor = if scale > 0.0f32 { scale } else { 1.0f32 }
+        self.dirty = true
+    }
+
+    /// Registers a CPU pixel buffer for a `SurfaceId` so software rendering blits it.
+    pub fn register_surface_pixels(mut self, surface_id: u64, width: i32, height: i32, rgba: List<u8>) {
+        self.surfaces.insert(surface_id, SoftwarePixels { width, height, pixels: rgba.copy() })
+        self.dirty = true
+    }
+
+    /// Registers the latest submitted RGBA frame from a `SurfaceSource` for software rendering.
+    pub fn register_surface_source(mut self, source: SurfaceSource) {
+        if let frame = source.latest_frame {
+            if frame.width > 0 and frame.height > 0 and frame.rgba_pixels.len() >= usize.wrap(frame.width * frame.height * 4) {
+                self.surfaces.insert(source.id.value, SoftwarePixels { width: frame.width, height: frame.height, pixels: frame.rgba_pixels.copy() })
+                self.dirty = true
+            }
+        }
+    }
+
+    pub fn minimum_frame_interval_ns(self, power: PowerMode, thermal: ThermalState) -> i64 {
+        var best = 0i64
+        if not self.active {
+            if let iv = self.inactive_frame_interval_ns {
+                if iv > best { best = iv }
+            }
+        }
+        if power == PowerMode.LowPower {
+            if let iv = self.low_power_frame_interval_ns {
+                if iv > best { best = iv }
+            }
+        }
+        if thermal == ThermalState.Serious or thermal == ThermalState.Critical {
+            if let iv = self.thermal_frame_interval_ns {
+                if iv > best { best = iv }
+            }
+        }
+        return best
+    }
+
+    pub fn should_throttle(mut self, now_ns: i64, power: PowerMode, thermal: ThermalState) -> bool {
+        let min_iv = self.minimum_frame_interval_ns(power, thermal)
+        if min_iv <= 0i64 {
+            return false
+        }
+        if now_ns - self.last_frame_ns < min_iv {
+            self.profile.throttled_frames += 1u64
+            return true
+        }
+        return false
+    }
+
+    /// Runs full 3-phase frame render (request_layout -> prepaint -> paint) over `root`.
+    pub fn draw<TS: TextSystem>(mut self, root: Element, text_system: mut TS, now_ns: i64 = 0i64) {
+        self.last_frame_ns = now_ns
+        self.scene.clear()
+        self.scene.clear_color = self.clear_color
+        self.atlas.begin_frame()
+        self.layout.clear()
+        self.layout.rem_size = self.rem_size
+        self.ax_tree.clear()
+        self.dispatch_tree.clear()
+        self.focus.tab_stops.clear()
+        self.focus_id_to_element_id.clear()
+        self.element_id_to_dispatch_node.clear()
+        self.hitboxes.clear()
+        self.interactives.clear()
+        self.layout_reused_keys.clear()
+        self.next_hitbox_id = 1u64
+
+        var reused_views: usize = 0
+        var rendered_views: usize = 0
+        let base_text = TextStyle.default_style()
+        let root_w = self.size.width
+        let root_layout_id = self.build_layout_tree(root, base_text, some(root_w), mut text_system, mut reused_views, mut rendered_views)
+        self.layout.compute_layout(
+            root_layout_id,
+            AvailableSpace.Definite(self.size.width),
+            AvailableSpace.Definite(self.size.height),
+        )
+
+        let full_clip = Bounds.new(0.0f32, 0.0f32, self.size.width, self.size.height)
+        var node_cursor: usize = 0
+        var deferred_queue = List<DeferredEntry>()
+        self.prepaint_and_paint(
+            root,
+            mut node_cursor,
+            base_text,
+            full_clip,
+            Point.zero(),
+            -1,
+            mut text_system,
+            mut deferred_queue,
+            true,
+        )
+        var defer_pass: usize = 0usize
+        while deferred_queue.len() > 0 and defer_pass < 8usize {
+            defer_pass += 1usize
+            deferred_queue.sort_by_key(|d| i64(d.priority) * 1_000_000i64 + i64.wrap(d.order))
+            let batch = deferred_queue.copy()
+            deferred_queue.clear()
+            for d in batch {
+                var dc = d.node_start
+                self.prepaint_and_paint(
+                    d.el,
+                    mut dc,
+                    d.inherited_text,
+                    d.clip_bounds,
+                    d.scroll_shift,
+                    d.parent_ax,
+                    mut text_system,
+                    mut deferred_queue,
+                    false,
+                )
+            }
+        }
+
+        self.profile.frame_number += 1u64
+        self.profile.layout_nodes = self.layout.nodes.len()
+        self.profile.primitives = self.scene.primitive_count()
+        self.profile.batches = self.scene.batches.len()
+        self.profile.hitboxes = self.hitboxes.len()
+        self.profile.ax_nodes = self.ax_tree.nodes.len()
+        self.profile.reused_views = reused_views
+        self.profile.rendered_views = rendered_views
+        self.dirty = false
+    }
+
+    fn hash_text_wrap_key(text: String, family: String, fs_q: i32, wrap_q: i32, weight_q: i32, style_u8: u8, clamp_q: i32, overflow_u8: u8) -> u64 {
+        var h: u64 = 14695981039346656037u64
+        h = (h ^ u64(u32.wrap(fs_q))) * 1099511628211u64
+        h = (h ^ u64(u32.wrap(wrap_q))) * 1099511628211u64
+        h = (h ^ u64(u32.wrap(weight_q))) * 1099511628211u64
+        h = (h ^ u64(style_u8)) * 1099511628211u64
+        h = (h ^ u64(u32.wrap(clamp_q))) * 1099511628211u64
+        h = (h ^ u64(overflow_u8)) * 1099511628211u64
+        for i in 0usize..family.len() {
+            h = (h ^ u64(family.byte_at(i))) * 1099511628211u64
+        }
+        h = (h ^ 0xFFu64) * 1099511628211u64
+        for i in 0usize..text.len() {
+            h = (h ^ u64(text.byte_at(i))) * 1099511628211u64
+        }
+        return h
+    }
+
+    fn measure_plain_text<TS: TextSystem>(mut self, text_system: mut TS, text: String, style: TextStyle, fs: f32, lh: f32, wrap_w: f32?) -> Size {
+        let fs_q = i32.saturate(fs * 16.0f32)
+        let wrap_q = if let ww = wrap_w { i32.saturate(ww * 4.0f32) } else { -1 }
+        let weight_q = i32.saturate(style.font_weight)
+        let style_u8 = u8(style.font_style)
+        let clamp_q = if let lc = style.line_clamp { lc } else { -1 }
+        let overflow_u8 = u8(style.text_overflow)
+        let key = Window.hash_text_wrap_key(text, style.font_family, fs_q, wrap_q, weight_q, style_u8, clamp_q, overflow_u8)
+        if let entry = self.wrapped_text_cache.find(key) {
+            if entry.fs_q == fs_q and entry.wrap_q == wrap_q and entry.weight_q == weight_q and
+                entry.style_u8 == style_u8 and entry.clamp_q == clamp_q and entry.overflow_u8 == overflow_u8 and
+                entry.family == style.font_family and entry.text == text {
+                return Size.new(entry.max_line_w, f32.nearest(entry.line_count) * lh)
+            }
+        }
+        let runs = build_text_runs(text.len(), style, List<HighlightRange>())
+        let wrapped = wrap_text(mut text_system, text, fs, runs, wrap_w, style.line_clamp, style.text_overflow)
+        var max_w = 0.0f32
+        for l in wrapped.lines {
+            if l.width > max_w { max_w = l.width }
+        }
+        let lc = wrapped.lines.len()
+        if self.wrapped_text_cache.len() >= 1024usize {
+            self.wrapped_text_cache.clear()
+        }
+        self.wrapped_text_cache.insert(key, CachedWrappedText {
+            text: text.copy(),
+            family: style.font_family.copy(),
+            fs_q,
+            wrap_q,
+            weight_q,
+            style_u8,
+            clamp_q,
+            overflow_u8,
+            max_line_w: max_w,
+            line_count: lc,
+            wrapped,
+        })
+        return Size.new(max_w, f32.nearest(lc) * lh)
+    }
+
+    fn get_or_wrap_plain_text<TS: TextSystem>(mut self, text_system: mut TS, text: String, style: TextStyle, fs: f32, wrap_w: f32?) -> WrappedLine {
+        let fs_q = i32.saturate(fs * 16.0f32)
+        let wrap_q = if let ww = wrap_w { i32.saturate(ww * 4.0f32) } else { -1 }
+        let weight_q = i32.saturate(style.font_weight)
+        let style_u8 = u8(style.font_style)
+        let clamp_q = if let lc = style.line_clamp { lc } else { -1 }
+        let overflow_u8 = u8(style.text_overflow)
+        let key = Window.hash_text_wrap_key(text, style.font_family, fs_q, wrap_q, weight_q, style_u8, clamp_q, overflow_u8)
+        if let entry = self.wrapped_text_cache.find(key) {
+            if entry.fs_q == fs_q and entry.wrap_q == wrap_q and entry.weight_q == weight_q and
+                entry.style_u8 == style_u8 and entry.clamp_q == clamp_q and entry.overflow_u8 == overflow_u8 and
+                entry.family == style.font_family and entry.text == text {
+                return entry.wrapped.copy()
+            }
+        }
+        let runs = build_text_runs(text.len(), style, List<HighlightRange>())
+        let wrapped = wrap_text(mut text_system, text, fs, runs, wrap_w, style.line_clamp, style.text_overflow)
+        var max_w = 0.0f32
+        for l in wrapped.lines {
+            if l.width > max_w { max_w = l.width }
+        }
+        let lc = wrapped.lines.len()
+        if self.wrapped_text_cache.len() >= 1024usize {
+            self.wrapped_text_cache.clear()
+        }
+        self.wrapped_text_cache.insert(key, CachedWrappedText {
+            text: text.copy(),
+            family: style.font_family.copy(),
+            fs_q,
+            wrap_q,
+            weight_q,
+            style_u8,
+            clamp_q,
+            overflow_u8,
+            max_line_w: max_w,
+            line_count: lc,
+            wrapped: wrapped.copy(),
+        })
+        return wrapped
+    }
+
+    fn resolved_style_for(self, el: Element) -> Style {
+        let has_base = el.style_box.len() > 0usize
+        if el.props.state_styles.len() == 0usize {
+            return if has_base { el.style_box[0].to_style() } else { Style.default_style() }
+        }
+        var r = if has_base { el.style_box[0].copy() } else { StyleRefinement.empty() }
+        var is_hovered = false
+        var is_pressed = false
+        if let eid = el.props.element_id {
+            let key = eid.to_key()
+            if self.hovered_id == some(key.copy()) { is_hovered = true }
+            if self.pressed_id == some(key) { is_pressed = true }
+        }
+        var is_focus_vis = false
+        if el.props.extra.len() > 0usize {
+            if let fh = el.props.extra[0].focus_handle {
+                if self.focus.focused == some(fh.id) and self.focus.focus_visible {
+                    is_focus_vis = true
+                }
+            }
+        }
+        for ss in el.props.state_styles {
+            if ss.kind == STATE_STYLE_HOVER and is_hovered {
+                r.merge_from(ss.style)
+            } else if ss.kind == STATE_STYLE_ACTIVE and is_pressed {
+                r.merge_from(ss.style)
+            } else if ss.kind == STATE_STYLE_FOCUS_VISIBLE and is_focus_vis {
+                r.merge_from(ss.style)
+            }
+        }
+        return r.to_style()
+    }
+
+    fn build_layout_tree<TS: TextSystem>(
+        mut self,
+        el: Element,
+        inherited_text: TextStyle,
+        avail_w: f32?,
+        text_system: mut TS,
+        reused_views: mut usize,
+        rendered_views: mut usize,
+    ) -> LayoutId {
+        var st = self.resolved_style_for(el)
+        let has_text_override = not st.text.is_empty()
+        let has_extra = el.props.extra.len() > 0usize
+        if has_extra {
+            if let cpref = el.props.extra[0].caret_measure_prefix {
+                let ts_ref = if has_text_override { inherited_text.refine(st.text) } else { inherited_text.copy() }
+                let fs = ts_ref.font_size_px(self.rem_size)
+                let runs = build_text_runs(cpref.len(), ts_ref, List<HighlightRange>())
+                let shaped = text_system.shape_line(cpref, fs, runs)
+                st.inset_left = Length.Px(shaped.width)
+            }
+        }
+
+        // Compute inner available width for wrapping text descendants
+        let child_avail_w: f32? = if el.style_box.len() == 0usize and el.props.state_styles.len() == 0usize {
+            avail_w
+        } else {
+            let pad = st.resolved_padding(self.rem_size, avail_w ?? 0.0f32)
+            let border = st.resolved_border_widths(self.rem_size)
+            let inset_x = pad.horizontal() + border.horizontal()
+            let resolved_w = st.width.resolve(self.rem_size, avail_w)
+            if let rw = resolved_w {
+                some(max_f32(0.0f32, rw - inset_x))
+            } else if let aw = avail_w {
+                some(max_f32(0.0f32, aw - inset_x))
+            } else {
+                none
+            }
+        }
+
+        if has_extra {
+            if let vk = el.props.extra[0].view_cache_key {
+                let vver = el.props.extra[0].view_cache_version
+                var hit_size: Size? = none
+                if let cached = self.view_cache.find(vk) {
+                    var cur_hov: String? = none
+                    var cur_prs: String? = none
+                    var cur_foc: u64? = none
+                    for rec in cached.cached_interactives {
+                        if cur_hov == none and self.hovered_id == some(rec.id_key.copy()) {
+                            cur_hov = some(rec.id_key.copy())
+                        }
+                        if cur_prs == none and self.pressed_id == some(rec.id_key.copy()) {
+                            cur_prs = some(rec.id_key.copy())
+                        }
+                        if cur_foc == none {
+                            if let fid = rec.focus_id {
+                                if self.focus.focused == some(FocusId { id: fid }) {
+                                    cur_foc = some(fid)
+                                }
+                            }
+                        }
+                    }
+                    let cur_fvis = if cur_foc != none { self.focus.focus_visible } else { false }
+                    if cur_hov == cached.cached_hovered_id and
+                        cur_prs == cached.cached_pressed_id and
+                        cur_foc == cached.cached_focused_id and
+                        cur_fvis == cached.cached_focus_visible and
+                        cached.atlas_generation == self.atlas.recycle_generation and
+                        cached.version == vver and
+                        cached.viewport_size.width == self.size.width and
+                        cached.viewport_size.height == self.size.height and
+                        cached.scale_factor == self.scale_factor and
+                        not cached.last_bounds.is_empty() {
+                        hit_size = some(cached.last_bounds.size)
+                    }
+                }
+                if let sz = hit_size {
+                    reused_views += 1
+                    self.layout_reused_keys.insert(vk.copy())
+                    self.layout.record_reused_subtree()
+                    return self.layout.new_leaf(st, sz)
+                }
+                rendered_views += 1
+                self.view_cache.insert(vk.copy(), ViewCacheEntry {
+                    key: vk.copy(),
+                    version: vver,
+                    viewport_size: self.size,
+                    scale_factor: self.scale_factor,
+                    last_bounds: Bounds.zero(),
+                    hit_count: 0u64,
+                    cached_scene: Scene.new(),
+                    cached_hitboxes: List<Hitbox>(),
+                    cached_interactives: List<InteractiveRecord>(),
+                    cached_interactive_disp_rel: List<i32>(),
+                    cached_ax_nodes: List<AccessibilityNode>(),
+                    cached_tab_stops: List<(u64, i32)>(),
+                    cached_focus_ids: List<(u64, String)>(),
+                    cached_dispatch_contexts: List<(i32, KeyContext?, u64?, List<String>)>(),
+                    ax_base_index: -1,
+                    ax_parent_index: -1,
+                    cached_hovered_id: none,
+                    cached_pressed_id: none,
+                    cached_focused_id: none,
+                    cached_focus_visible: false,
+                    atlas_generation: self.atlas.recycle_generation,
+                })
+            }
+        }
+
+        match el.kind {
+            ElementKind.Text(content) => {
+                if has_text_override {
+                    let next_text = inherited_text.refine(st.text)
+                    let fs = next_text.font_size_px(self.rem_size)
+                    let lh = next_text.line_height_px(self.rem_size)
+                    let wrap_w: f32? = if next_text.white_space == WhiteSpace.Nowrap { none } else { child_avail_w }
+                    let measured = self.measure_plain_text(mut text_system, content, next_text, fs, lh, wrap_w)
+                    return self.layout.new_leaf(st, measured)
+                }
+                let fs = inherited_text.font_size_px(self.rem_size)
+                let lh = inherited_text.line_height_px(self.rem_size)
+                let wrap_w: f32? = if inherited_text.white_space == WhiteSpace.Nowrap { none } else { child_avail_w }
+                let measured = self.measure_plain_text(mut text_system, content, inherited_text, fs, lh, wrap_w)
+                return self.layout.new_leaf(st, measured)
+            },
+            ElementKind.StyledText { text, highlights } => {
+                let next_text = if has_text_override { inherited_text.refine(st.text) } else { inherited_text.copy() }
+                let fs = next_text.font_size_px(self.rem_size)
+                let lh = next_text.line_height_px(self.rem_size)
+                let wrap_w: f32? = if next_text.white_space == WhiteSpace.Nowrap { none } else { child_avail_w }
+                let runs = build_text_runs(text.len(), next_text, highlights)
+                let wrapped = wrap_text(mut text_system, text, fs, runs, wrap_w, next_text.line_clamp, next_text.text_overflow)
+                let measured = wrapped.size(lh)
+                return self.layout.new_leaf(st, measured)
+            },
+            _ => {
+                let n_ch = el.children.len()
+                let my_id = self.layout.new_empty_node(st)
+                if n_ch == 0usize {
+                    return my_id
+                }
+                if has_text_override {
+                    let next_text = inherited_text.refine(self.layout.nodes[my_id.id].style.text)
+                    for c in el.children {
+                        let cid = self.build_layout_tree(c, next_text, child_avail_w, mut text_system, mut reused_views, mut rendered_views)
+                        self.layout.append_child(my_id, cid)
+                    }
+                } else {
+                    for c in el.children {
+                        let cid = self.build_layout_tree(c, inherited_text, child_avail_w, mut text_system, mut reused_views, mut rendered_views)
+                        self.layout.append_child(my_id, cid)
+                    }
+                }
+                return my_id
+            },
+        }
+    }
+
+    fn prepaint_and_paint<TS: TextSystem>(
+        mut self,
+        el: Element,
+        node_cursor: mut usize,
+        inherited_text: TextStyle,
+        clip_bounds: Bounds,
+        scroll_shift: Point,
+        parent_ax: i32,
+        text_system: mut TS,
+        deferred_queue: mut List<DeferredEntry>,
+        allow_defer: bool,
+    ) {
+        let my_layout_id = LayoutId { id: node_cursor }
+        let lid = my_layout_id.id
+        node_cursor += 1
+        if self.layout.nodes[lid].style.display == DisplayMode.None {
+            self.skip_subtree_layout_ids(el, mut node_cursor)
+            return
+        }
+        let raw_bounds = self.layout.layout_bounds(my_layout_id)
+        let has_extra = el.props.extra.len() > 0usize
+
+        // Defer overlay subtrees (dialogs, popovers, tooltips) until after the main pass, sorted by priority.
+        if allow_defer and has_extra and el.props.extra[0].is_deferred {
+            let full_clip = Bounds.new(0.0f32, 0.0f32, self.size.width, self.size.height)
+            let eff_shift = if let anchor = el.props.extra[0].anchor_position {
+                Point.new(anchor.x - raw_bounds.origin.x, anchor.y - raw_bounds.origin.y)
+            } else {
+                scroll_shift
+            }
+            deferred_queue.push(DeferredEntry {
+                priority: el.props.extra[0].deferred_priority,
+                order: deferred_queue.len(),
+                el: el.copy(),
+                node_start: lid,
+                inherited_text: inherited_text.copy(),
+                clip_bounds: full_clip,
+                scroll_shift: eff_shift,
+                parent_ax,
+            })
+            self.skip_subtree_layout_ids(el, mut node_cursor)
+            return
+        }
+
+        let has_text_override = not self.layout.nodes[lid].style.text.is_empty()
+        let refined_text: TextStyle? = if has_text_override {
+            some(inherited_text.refine(self.layout.nodes[lid].style.text))
+        } else {
+            none
+        }
+        let bounds = if has_extra {
+            if let anchor = el.props.extra[0].anchor_position {
+                if allow_defer {
+                    Bounds.from_origin_size(anchor, raw_bounds.size)
+                } else {
+                    raw_bounds.offset(scroll_shift)
+                }
+            } else {
+                raw_bounds.offset(scroll_shift)
+            }
+        } else {
+            raw_bounds.offset(scroll_shift)
+        }
+        let content_sz = self.layout.content_size(my_layout_id)
+
+        // Dispatch tree & focus registration
+        var focus_id_opt: u64? = none
+        var pushed_dispatch = false
+        var block_mouse = false
+        var extra_has_mouse_or_actions = false
+        if has_extra {
+            if let fh = el.props.extra[0].focus_handle {
+                focus_id_opt = some(fh.id.id)
+                if fh.tab_stop or el.props.extra[0].tab_index != none {
+                    self.focus.tab_stops.register(fh.id, el.props.extra[0].tab_index ?? fh.tab_index)
+                }
+            }
+            block_mouse = el.props.extra[0].block_mouse
+            extra_has_mouse_or_actions = el.props.extra[0].on_mouse_down_tag != none or
+                el.props.extra[0].on_mouse_move_tag != none or
+                el.props.extra[0].on_scroll_tag != none or
+                block_mouse or
+                focus_id_opt != none or
+                el.props.extra[0].actions.len() > 0usize
+            pushed_dispatch = el.props.extra[0].key_context != none or focus_id_opt != none or el.props.extra[0].actions.len() > 0usize
+            if pushed_dispatch {
+                _ = self.dispatch_tree.push_node(el.props.extra[0].key_context.copy(), focus_id_opt)
+                for act in el.props.extra[0].actions {
+                    self.dispatch_tree.register_action(act.action_name)
+                }
+            }
+        }
+
+        let is_scrollable_x = self.layout.nodes[lid].style.overflow_x == Overflow.Scroll
+        let is_scrollable_y = self.layout.nodes[lid].style.overflow_y == Overflow.Scroll
+        let st_cursor = self.layout.nodes[lid].style.cursor
+        let st_visibility = self.layout.nodes[lid].style.visibility
+        let st_opacity = self.layout.nodes[lid].style.opacity
+        let st_border_style = self.layout.nodes[lid].style.border_style
+        let st_scrollbar_hidden = self.layout.nodes[lid].style.scrollbar_hidden
+        let st_bg = self.layout.nodes[lid].style.background
+        let st_border_color = self.layout.nodes[lid].style.border_color
+
+        let needs_hitbox = el.props.on_click_tag != none or
+            extra_has_mouse_or_actions or
+            el.props.state_styles.len() > 0usize or
+            is_scrollable_x or
+            is_scrollable_y or
+            st_cursor != none or
+            el.props.role != none
+
+        let has_aria_label = has_extra and el.props.extra[0].aria_label != none
+        let has_test_id = has_extra and el.props.extra[0].test_id != none
+        let derived_text = if has_aria_label { String() } else { extract_label_text(el) }
+        let needs_ax = el.props.role != none or has_aria_label or has_test_id or derived_text.len() > 0usize
+
+        let cur_dn_opt = self.dispatch_tree.current_node()
+        let needs_id_key = needs_hitbox or needs_ax or focus_id_opt != none or is_scrollable_x or is_scrollable_y or (cur_dn_opt != none and el.props.element_id != none)
+        let id_key = if needs_id_key {
+            if let eid = el.props.element_id { eid.to_key() } else { "node#{lid}" }
+        } else {
+            String()
+        }
+        if needs_id_key {
+            if let cur_dn = cur_dn_opt {
+                self.element_id_to_dispatch_node.insert(id_key.copy(), cur_dn.id)
+            }
+            if let fid = focus_id_opt {
+                self.focus_id_to_element_id.insert(fid, id_key.copy())
+            }
+        }
+
+        if needs_hitbox and not bounds.is_empty() {
+            let hid = HitboxId { id: self.next_hitbox_id }
+            self.next_hitbox_id += 1u64
+            let hb_beh = if block_mouse { HitboxBehavior.BlockMouse } else { HitboxBehavior.Normal }
+            let clipped_b = bounds.intersect(clip_bounds)
+            self.hitboxes.push(Hitbox { id: hid, bounds: clipped_b, behavior: hb_beh })
+            self.interactives.push(InteractiveRecord {
+                id_key: id_key.copy(),
+                bounds: clipped_b,
+                hitbox_id: hid,
+                focus_id: focus_id_opt,
+                disabled: if has_extra { el.props.extra[0].aria_disabled } else { false },
+                block_mouse,
+                cursor: st_cursor ?? CursorStyle.Arrow,
+                on_click_tag: el.props.on_click_tag.copy(),
+                on_click_payload: el.props.on_click_payload.copy(),
+                on_mouse_down_tag: if has_extra { el.props.extra[0].on_mouse_down_tag.copy() } else { none },
+                on_mouse_move_tag: if has_extra { el.props.extra[0].on_mouse_move_tag.copy() } else { none },
+                on_scroll_tag: if has_extra { el.props.extra[0].on_scroll_tag.copy() } else { none },
+                actions: if has_extra { el.props.extra[0].actions.copy() } else { List<ActionBinding>() },
+                scrollable_x: is_scrollable_x,
+                scrollable_y: is_scrollable_y,
+                content_width: content_sz.width,
+                content_height: content_sz.height,
+                viewport_width: bounds.width(),
+                viewport_height: bounds.height(),
+            })
+        }
+
+        // Accessibility node registration
+        var my_ax = parent_ax
+        if needs_ax {
+            let role = el.props.role ?? (if derived_text.len() > 0 and el.children.len() == 0 { AccessibilityRole.StaticText } else { AccessibilityRole.Generic })
+            let label = if has_aria_label { el.props.extra[0].aria_label.copy() ?? String() } else { derived_text }
+            var ax = AccessibilityNode.new_owned(id_key.copy(), role, label)
+            ax.parent_index = parent_ax
+            ax.bounds = bounds
+            ax.focus_id = focus_id_opt
+            ax.visible = st_visibility == Visibility.Visible
+            ax.can_press = el.props.on_click_tag != none
+            ax.can_focus = focus_id_opt != none
+            if has_extra {
+                ax.test_id = el.props.extra[0].test_id.copy()
+                ax.disabled = el.props.extra[0].aria_disabled
+                ax.checked = el.props.extra[0].aria_checked
+                ax.selected = el.props.extra[0].aria_selected
+                ax.expanded = el.props.extra[0].aria_expanded
+                ax.secure = el.props.extra[0].aria_secure
+                ax.secure_len = el.props.extra[0].aria_secure_len
+                ax.numeric_value = el.props.extra[0].aria_numeric
+                ax.numeric_min = el.props.extra[0].aria_min
+                ax.numeric_max = el.props.extra[0].aria_max
+                ax.value = el.props.extra[0].aria_value.copy() ?? String()
+                ax.placeholder = el.props.extra[0].aria_placeholder.copy() ?? String()
+                ax.help = el.props.extra[0].aria_help.copy() ?? String()
+                ax.key_shortcut = el.props.extra[0].aria_shortcut.copy() ?? String()
+                ax.level = el.props.extra[0].aria_level
+                ax.pos_in_set = el.props.extra[0].aria_pos_in_set
+                ax.set_size = el.props.extra[0].aria_set_size
+                ax.row_index = el.props.extra[0].aria_row_index
+                ax.col_index = el.props.extra[0].aria_col_index
+                ax.row_count = el.props.extra[0].aria_row_count
+                ax.col_count = el.props.extra[0].aria_col_count
+                ax.selection_start = el.props.extra[0].aria_selection_start
+                ax.selection_end = el.props.extra[0].aria_selection_end
+                ax.caret_y_offset = el.props.extra[0].aria_caret_y
+                if let apref = el.props.extra[0].aria_caret_prefix {
+                    if let rt = refined_text {
+                        let fs = rt.font_size_px(self.rem_size)
+                        let runs = build_text_runs(apref.len(), rt, List<HighlightRange>())
+                        let shaped = text_system.shape_line(apref, fs, runs)
+                        ax.caret_x_offset = shaped.width
+                    } else {
+                        let fs = inherited_text.font_size_px(self.rem_size)
+                        let runs = build_text_runs(apref.len(), inherited_text, List<HighlightRange>())
+                        let shaped = text_system.shape_line(apref, fs, runs)
+                        ax.caret_x_offset = shaped.width
+                    }
+                }
+            }
+            my_ax = self.ax_tree.add_node(ax)
+            if let fid = focus_id_opt {
+                if self.focus.focused == some(FocusId { id: fid }) {
+                    self.ax_tree.focused_index = my_ax
+                }
+            }
+        }
+
+        // Paint phase
+        let scale = self.scale_factor
+        let dev_bounds = bounds.scale(scale)
+        let dev_clip = clip_bounds.scale(scale)
+        let radii = self.layout.nodes[lid].style.resolved_corner_radii(bounds.size, self.rem_size).scale(scale)
+        let borders = self.layout.nodes[lid].style.resolved_border_widths(self.rem_size).scale(scale)
+
+        if st_visibility == Visibility.Visible {
+            let n_sh = self.layout.nodes[lid].style.box_shadows.len()
+            if n_sh > 0usize {
+                for si in 0usize..n_sh {
+                    let sh = self.layout.nodes[lid].style.box_shadows[si]
+                    if not sh.inset {
+                        let sb = bounds.offset(sh.offset).expand(sh.spread_radius).scale(scale)
+                        _ = self.scene.insert_shadow(Shadow {
+                            blur_radius: sh.blur_radius * scale,
+                            bounds: sb,
+                            corner_radii: radii,
+                            content_mask: dev_clip,
+                            color: sh.color.opacity(st_opacity),
+                        })
+                    }
+                }
+            }
+            // Background fill
+            if let bg = st_bg {
+                if not bg.is_transparent() {
+                    var fill = bg
+                    fill.color0 = fill.color0.opacity(st_opacity)
+                    fill.color1 = fill.color1.opacity(st_opacity)
+                    _ = self.scene.insert_quad(Quad {
+                        border_style: st_border_style,
+                        bounds: dev_bounds,
+                        content_mask: dev_clip,
+                        background: fill,
+                        border_color: Rgba.transparent(),
+                        corner_radii: radii,
+                        border_widths: Edges.zero(),
+                    })
+                }
+            }
+            // Inset shadows
+            if n_sh > 0usize {
+                for si in 0usize..n_sh {
+                    let sh = self.layout.nodes[lid].style.box_shadows[si]
+                    if sh.inset {
+                        let hole = bounds.offset(sh.offset).inset(Edges.all(sh.spread_radius)).scale(scale)
+                        _ = self.scene.insert_inset_shadow(InsetShadow {
+                            blur_radius: sh.blur_radius * scale,
+                            bounds: dev_bounds,
+                            corner_radii: radii,
+                            content_mask: dev_clip,
+                            color: sh.color.opacity(st_opacity),
+                            hole_bounds: hole,
+                            hole_corner_radii: radii,
+                        })
+                    }
+                }
+            }
+
+            // Kind-specific content paint
+            match el.kind {
+                ElementKind.Text(content) => {
+                    if let rt = refined_text {
+                        self.paint_text(content, bounds, clip_bounds, rt, List<HighlightRange>(), mut text_system)
+                    } else {
+                        self.paint_text(content, bounds, clip_bounds, inherited_text, List<HighlightRange>(), mut text_system)
+                    }
+                },
+                ElementKind.StyledText { text, highlights } => {
+                    if let rt = refined_text {
+                        self.paint_text(text, bounds, clip_bounds, rt, highlights, mut text_system)
+                    } else {
+                        self.paint_text(text, bounds, clip_bounds, inherited_text, highlights, mut text_system)
+                    }
+                },
+                ElementKind.Img { source, object_fit, grayscale } => {
+                    self.paint_img(source, object_fit, grayscale, bounds, dev_clip, radii, st_opacity)
+                },
+                ElementKind.Svg { key, bytes, transform } => {
+                    let svg_color = if let rt = refined_text { rt.color } else { inherited_text.color }
+                    self.paint_svg(key, bytes, transform, bounds, dev_clip, radii, svg_color, st_opacity)
+                },
+                ElementKind.Canvas { ops } => {
+                    for op in ops {
+                        let scaled_path = op.path.scale(scale)
+                        _ = self.scene.insert_path(scaled_path, dev_clip, op.background)
+                    }
+                },
+                ElementKind.Surface { surface_id, generation, opacity } => {
+                    _ = self.scene.insert_surface(SurfaceSprite {
+                        opacity: opacity * st_opacity,
+                        bounds: dev_bounds,
+                        content_mask: dev_clip,
+                        corner_radii: radii,
+                        surface_id,
+                        generation,
+                    })
+                },
+                _ => {},
+            }
+        }
+
+        // Real ViewCache replay on hit (translating origin delta so sibling shifts/scrolls stay 100% consistent with layout), or capture on miss.
+        var replayed_cache = false
+        let vk_opt: String? = if has_extra { el.props.extra[0].view_cache_key.copy() } else { none }
+        if let vk = vk_opt {
+            let layout_skipped = self.layout_reused_keys.contains(vk)
+            var replay_entry: ViewCacheEntry? = none
+            if layout_skipped {
+                if let cached = self.view_cache.find(vk) {
+                    replay_entry = some(cached.copy())
+                }
+            }
+            if let entry = replay_entry {
+                if let mut_cached = mut self.view_cache.find(vk) {
+                    mut_cached.hit_count += 1u64
+                }
+                let delta_logical = Point.new(bounds.origin.x - entry.last_bounds.origin.x, bounds.origin.y - entry.last_bounds.origin.y)
+                let delta_dev = Point.new(delta_logical.x * scale, delta_logical.y * scale)
+                self.replay_cached_scene(entry.cached_scene, delta_dev, dev_clip)
+                let base_parent_dn = self.dispatch_tree.current_node()
+                var replayed_dns = List<DispatchNodeId>()
+                for (parent_rel, dc_ctx, dc_fid, dc_acts) in entry.cached_dispatch_contexts {
+                    let parent_opt: DispatchNodeId? = if parent_rel >= 0 and usize.wrap(parent_rel) < replayed_dns.len() {
+                        some(replayed_dns[usize.wrap(parent_rel)])
+                    } else {
+                        base_parent_dn
+                    }
+                    let new_dn = self.dispatch_tree.insert_node_with_parent(parent_opt, dc_ctx.copy(), dc_fid, dc_acts.copy())
+                    replayed_dns.push(new_dn)
+                }
+                let new_ax_base = i32.wrap(self.ax_tree.nodes.len())
+                for ax_n in entry.cached_ax_nodes {
+                    var copy_ax = ax_n.copy()
+                    copy_ax.bounds = copy_ax.bounds.offset(delta_logical)
+                    if copy_ax.parent_index == entry.ax_parent_index {
+                        copy_ax.parent_index = my_ax
+                    } else if entry.ax_base_index >= 0 and copy_ax.parent_index >= entry.ax_base_index {
+                        copy_ax.parent_index = new_ax_base + (copy_ax.parent_index - entry.ax_base_index)
+                    }
+                    let added_idx = self.ax_tree.add_node(copy_ax)
+                    if let fid = ax_n.focus_id {
+                        if self.focus.focused == some(FocusId { id: fid }) {
+                            self.ax_tree.focused_index = added_idx
+                        }
+                    }
+                }
+                for (tfid, tidx) in entry.cached_tab_stops {
+                    self.focus.tab_stops.register(FocusId { id: tfid }, tidx)
+                }
+                for (ffid, feid) in entry.cached_focus_ids {
+                    self.focus_id_to_element_id.insert(ffid, feid.copy())
+                }
+                for ci in 0usize..entry.cached_interactives.len() {
+                    let hid = HitboxId { id: self.next_hitbox_id }
+                    self.next_hitbox_id += 1u64
+                    var rec = entry.cached_interactives[ci].copy()
+                    rec.hitbox_id = hid
+                    rec.bounds = rec.bounds.offset(delta_logical).intersect(clip_bounds)
+                    let drel = if ci < entry.cached_interactive_disp_rel.len() { entry.cached_interactive_disp_rel[ci] } else { -1 }
+                    if drel >= 0 and usize.wrap(drel) < replayed_dns.len() {
+                        self.element_id_to_dispatch_node.insert(rec.id_key.copy(), replayed_dns[usize.wrap(drel)].id)
+                    } else if let bdn = base_parent_dn {
+                        self.element_id_to_dispatch_node.insert(rec.id_key.copy(), bdn.id)
+                    }
+                    let hb_bounds = if ci < entry.cached_hitboxes.len() {
+                        entry.cached_hitboxes[ci].bounds.offset(delta_logical).intersect(clip_bounds)
+                    } else {
+                        rec.bounds
+                    }
+                    let hb_beh = if rec.block_mouse { HitboxBehavior.BlockMouse } else { HitboxBehavior.Normal }
+                    self.hitboxes.push(Hitbox { id: hid, bounds: hb_bounds, behavior: hb_beh })
+                    self.interactives.push(rec)
+                }
+                replayed_cache = true
+            }
+        }
+
+        if not replayed_cache and el.children.len() > 0usize {
+            let cache_batch0 = self.scene.batches.len()
+            let cache_q0 = self.scene.quads.len()
+            let cache_s0 = self.scene.shadows.len()
+            let cache_is0 = self.scene.inset_shadows.len()
+            let cache_u0 = self.scene.underlines.len()
+            let cache_m0 = self.scene.mono_sprites.len()
+            let cache_p0 = self.scene.poly_sprites.len()
+            let cache_path0 = self.scene.paths.len()
+            let cache_surf0 = self.scene.surfaces.len()
+            let cache_hb0 = self.hitboxes.len()
+            let cache_int0 = self.interactives.len()
+            let cache_ax0 = self.ax_tree.nodes.len()
+            let cache_tab0 = self.focus.tab_stops.entries.len()
+            let cache_disp0 = self.dispatch_tree.nodes.len()
+
+            // Children clip & scroll offset
+            let child_clip = if let mask = self.layout.nodes[lid].style.overflow_mask(bounds, self.rem_size) {
+                clip_bounds.intersect(mask)
+            } else {
+                clip_bounds
+            }
+            var child_scroll = scroll_shift
+            if is_scrollable_x or is_scrollable_y {
+                let off = self.scroll_offsets.get(id_key) ?? el.props.scroll_offset
+                let sx = if is_scrollable_x { scroll_shift.x - off.x } else { scroll_shift.x }
+                let sy = if is_scrollable_y { scroll_shift.y - off.y } else { scroll_shift.y }
+                child_scroll = Point.new(sx, sy)
+            }
+
+            // Real viewport virtualization for UniformList / VariableList
+            let virt_spec: (f32, f32, usize)? = match el.kind {
+                ElementKind.UniformList { item_height, scroll_offset_y, .. } => some((item_height, scroll_offset_y, 2usize)),
+                ElementKind.VariableList { estimated_item_height, scroll_offset_y, .. } => some((estimated_item_height, scroll_offset_y, 3usize)),
+                _ => none,
+            }
+            if let (raw_row_h, default_scroll, overscan) = virt_spec {
+                let eff_scroll = if let off = self.scroll_offsets.get(id_key) { off.y } else { default_scroll }
+                let row_h = max_f32(1.0f32, raw_row_h)
+                let first_vis = usize.wrap(i32.saturate(max_f32(0.0f32, (eff_scroll / row_h).floor())))
+                let last_vis = first_vis + usize.wrap(i32.saturate(max_f32(1.0f32, (bounds.height() / row_h).ceil()))) + overscan
+                for ci in 0usize..el.children.len() {
+                    if ci >= first_vis and ci < last_vis {
+                        if let rt = refined_text {
+                            self.prepaint_and_paint(el.children[ci], mut node_cursor, rt, child_clip, child_scroll, my_ax, mut text_system, mut deferred_queue, allow_defer)
+                        } else {
+                            self.prepaint_and_paint(el.children[ci], mut node_cursor, inherited_text, child_clip, child_scroll, my_ax, mut text_system, mut deferred_queue, allow_defer)
+                        }
+                    } else {
+                        node_cursor += 1
+                        self.skip_subtree_layout_ids(el.children[ci], mut node_cursor)
+                    }
+                }
+            } else if let rt = refined_text {
+                for c in el.children {
+                    self.prepaint_and_paint(c, mut node_cursor, rt, child_clip, child_scroll, my_ax, mut text_system, mut deferred_queue, allow_defer)
+                }
+            } else {
+                for c in el.children {
+                    self.prepaint_and_paint(c, mut node_cursor, inherited_text, child_clip, child_scroll, my_ax, mut text_system, mut deferred_queue, allow_defer)
+                }
+            }
+
+            if let vk = vk_opt {
+                let cscene = self.capture_scene_slice(cache_batch0, cache_q0, cache_s0, cache_is0, cache_u0, cache_m0, cache_p0, cache_path0, cache_surf0)
+                var chb = List<Hitbox>()
+                for i in cache_hb0..self.hitboxes.len() { chb.push(self.hitboxes[i]) }
+                var cint = List<InteractiveRecord>()
+                var cint_disp_rel = List<i32>()
+                var cfids = List<(u64, String)>()
+                for i in cache_int0..self.interactives.len() {
+                    let rec = self.interactives[i].copy()
+                    if let fid = rec.focus_id {
+                        cfids.push((fid, rec.id_key.copy()))
+                    }
+                    var drel = -1
+                    if let dn_idx = self.element_id_to_dispatch_node.get(rec.id_key) {
+                        if dn_idx >= cache_disp0 {
+                            drel = i32.wrap(dn_idx - cache_disp0)
+                        }
+                    }
+                    cint_disp_rel.push(drel)
+                    cint.push(rec)
+                }
+                var cax = List<AccessibilityNode>()
+                for i in cache_ax0..self.ax_tree.nodes.len() { cax.push(self.ax_tree.nodes[i].copy()) }
+                var ctabs = List<(u64, i32)>()
+                for i in cache_tab0..self.focus.tab_stops.entries.len() {
+                    let te = self.focus.tab_stops.entries[i]
+                    ctabs.push((te.focus_id.id, te.tab_index))
+                }
+                var cdisp = List<(i32, KeyContext?, u64?, List<String>)>()
+                for i in cache_disp0..self.dispatch_tree.nodes.len() {
+                    let dn = self.dispatch_tree.nodes[i].copy()
+                    let prel: i32 = if let p = dn.parent {
+                        if p.id >= cache_disp0 { i32.wrap(p.id - cache_disp0) } else { -1 }
+                    } else {
+                        -1
+                    }
+                    cdisp.push((prel, dn.key_context.copy(), dn.focus_id, dn.action_names.copy()))
+                }
+                var cap_hov: String? = none
+                var cap_prs: String? = none
+                var cap_foc: u64? = none
+                for rec in cint {
+                    if cap_hov == none and self.hovered_id == some(rec.id_key.copy()) {
+                        cap_hov = some(rec.id_key.copy())
+                    }
+                    if cap_prs == none and self.pressed_id == some(rec.id_key.copy()) {
+                        cap_prs = some(rec.id_key.copy())
+                    }
+                    if cap_foc == none {
+                        if let fid = rec.focus_id {
+                            if self.focus.focused == some(FocusId { id: fid }) {
+                                cap_foc = some(fid)
+                            }
+                        }
+                    }
+                }
+                self.view_cache.insert(vk.copy(), ViewCacheEntry {
+                    key: vk.copy(),
+                    version: el.props.extra[0].view_cache_version,
+                    viewport_size: self.size,
+                    scale_factor: self.scale_factor,
+                    last_bounds: bounds,
+                    hit_count: 0u64,
+                    cached_scene: cscene,
+                    cached_hitboxes: chb,
+                    cached_interactives: cint,
+                    cached_interactive_disp_rel: cint_disp_rel,
+                    cached_ax_nodes: cax,
+                    cached_tab_stops: ctabs,
+                    cached_focus_ids: cfids,
+                    cached_dispatch_contexts: cdisp,
+                    ax_base_index: i32.wrap(cache_ax0),
+                    ax_parent_index: my_ax,
+                    cached_hovered_id: cap_hov,
+                    cached_pressed_id: cap_prs,
+                    cached_focused_id: cap_foc,
+                    cached_focus_visible: if cap_foc != none { self.focus.focus_visible } else { false },
+                    atlas_generation: self.atlas.recycle_generation,
+                })
+            }
+        }
+
+        // Paint overlay scrollbar when content overflows
+        if st_visibility == Visibility.Visible and is_scrollable_y and not st_scrollbar_hidden {
+            let off = self.scroll_offsets.get(id_key) ?? el.props.scroll_offset
+            let show_bar = (not self.scrollbar_settings.auto_hide) or off.y > 0.0f32 or self.hovered_id == some(id_key.copy())
+            if show_bar {
+                if let thumb = compute_scrollbar_thumb(bounds, bounds.height(), content_sz.height, off.y, self.hovered_id == some(id_key.copy())) {
+                    _ = self.scene.insert_quad(Quad {
+                        bounds: thumb.scale(scale),
+                        content_mask: dev_bounds.intersect(dev_clip),
+                        background: Background.solid(Rgba.new(0.65f32, 0.7f32, 0.78f32, 0.45f32)),
+                        corner_radii: Corners.all(3.0f32 * scale),
+                    })
+                }
+            }
+        }
+
+        // Paint border on top of children (GPUI order)
+        if st_visibility == Visibility.Visible and not borders.is_zero() {
+            if let bc = st_border_color {
+                if not bc.is_transparent() {
+                    _ = self.scene.insert_quad(Quad {
+                        border_style: st_border_style,
+                        bounds: dev_bounds,
+                        content_mask: dev_clip,
+                        background: Background.solid(Rgba.transparent()),
+                        border_color: bc.opacity(st_opacity),
+                        corner_radii: radii,
+                        border_widths: borders,
+                    })
+                }
+            }
+        }
+
+        if pushed_dispatch {
+            self.dispatch_tree.pop_node()
+        }
+    }
+
+    fn capture_scene_slice(
+        self,
+        batch0: usize,
+        q0: usize,
+        s0: usize,
+        is0: usize,
+        u0: usize,
+        m0: usize,
+        p0: usize,
+        path0: usize,
+        surf0: usize,
+    ) -> Scene {
+        var out = Scene.new()
+        let start_b = if batch0 > 0 { batch0 - 1usize } else { 0usize }
+        for bi in start_b..self.scene.batches.len() {
+            let b = self.scene.batches[bi]
+            let bend = b.start + b.count
+            match b.kind {
+                PrimitiveKind.Quad => {
+                    let lo = if b.start > q0 { b.start } else { q0 }
+                    for i in lo..bend { _ = out.insert_quad(self.scene.quads[i]) }
+                },
+                PrimitiveKind.Shadow => {
+                    let lo = if b.start > s0 { b.start } else { s0 }
+                    for i in lo..bend { _ = out.insert_shadow(self.scene.shadows[i]) }
+                },
+                PrimitiveKind.InsetShadow => {
+                    let lo = if b.start > is0 { b.start } else { is0 }
+                    for i in lo..bend { _ = out.insert_inset_shadow(self.scene.inset_shadows[i]) }
+                },
+                PrimitiveKind.Underline => {
+                    let lo = if b.start > u0 { b.start } else { u0 }
+                    for i in lo..bend { _ = out.insert_underline(self.scene.underlines[i]) }
+                },
+                PrimitiveKind.MonochromeSprite => {
+                    let lo = if b.start > m0 { b.start } else { m0 }
+                    for i in lo..bend { _ = out.insert_mono_sprite(self.scene.mono_sprites[i]) }
+                },
+                PrimitiveKind.PolychromeSprite => {
+                    let lo = if b.start > p0 { b.start } else { p0 }
+                    for i in lo..bend { _ = out.insert_poly_sprite(self.scene.poly_sprites[i]) }
+                },
+                PrimitiveKind.Surface => {
+                    let lo = if b.start > surf0 { b.start } else { surf0 }
+                    for i in lo..bend { _ = out.insert_surface(self.scene.surfaces[i]) }
+                },
+                PrimitiveKind.Path => {
+                    let lo = if b.start > path0 { b.start } else { path0 }
+                    for i in lo..bend {
+                        let p = self.scene.paths[i]
+                        var verts = List<PathVertex>()
+                        for vi in p.vertex_start..(p.vertex_start + p.vertex_count) {
+                            verts.push(self.scene.path_vertices[vi])
+                        }
+                        let bp = BuiltPath { bounds: p.bounds, vertices: verts }
+                        _ = out.insert_path(bp, p.content_mask, p.background)
+                    }
+                },
+            }
+        }
+        return out
+    }
+
+    fn replay_cached_scene(mut self, src: Scene, delta_dev: Point, dev_clip: Bounds) {
+        let shifted = delta_dev.x != 0.0f32 or delta_dev.y != 0.0f32
+        for b in src.batches {
+            let bend = b.start + b.count
+            match b.kind {
+                PrimitiveKind.Quad => {
+                    for i in b.start..bend {
+                        var q = src.quads[i]
+                        if shifted {
+                            q.bounds = q.bounds.offset(delta_dev)
+                            q.content_mask = q.content_mask.offset(delta_dev)
+                        }
+                        q.content_mask = q.content_mask.intersect(dev_clip)
+                        _ = self.scene.insert_quad(q)
+                    }
+                },
+                PrimitiveKind.Shadow => {
+                    for i in b.start..bend {
+                        var s = src.shadows[i]
+                        if shifted {
+                            s.bounds = s.bounds.offset(delta_dev)
+                            s.content_mask = s.content_mask.offset(delta_dev)
+                        }
+                        s.content_mask = s.content_mask.intersect(dev_clip)
+                        _ = self.scene.insert_shadow(s)
+                    }
+                },
+                PrimitiveKind.InsetShadow => {
+                    for i in b.start..bend {
+                        var s = src.inset_shadows[i]
+                        if shifted {
+                            s.bounds = s.bounds.offset(delta_dev)
+                            s.hole_bounds = s.hole_bounds.offset(delta_dev)
+                            s.content_mask = s.content_mask.offset(delta_dev)
+                        }
+                        s.content_mask = s.content_mask.intersect(dev_clip)
+                        _ = self.scene.insert_inset_shadow(s)
+                    }
+                },
+                PrimitiveKind.Underline => {
+                    for i in b.start..bend {
+                        var u = src.underlines[i]
+                        if shifted {
+                            u.bounds = u.bounds.offset(delta_dev)
+                            u.content_mask = u.content_mask.offset(delta_dev)
+                        }
+                        u.content_mask = u.content_mask.intersect(dev_clip)
+                        _ = self.scene.insert_underline(u)
+                    }
+                },
+                PrimitiveKind.MonochromeSprite => {
+                    for i in b.start..bend {
+                        var m = src.mono_sprites[i]
+                        if shifted {
+                            m.bounds = m.bounds.offset(delta_dev)
+                            m.content_mask = m.content_mask.offset(delta_dev)
+                        }
+                        m.content_mask = m.content_mask.intersect(dev_clip)
+                        self.atlas.touch_texture(m.tile.texture_id)
+                        _ = self.scene.insert_mono_sprite(m)
+                    }
+                },
+                PrimitiveKind.PolychromeSprite => {
+                    for i in b.start..bend {
+                        var p = src.poly_sprites[i]
+                        if shifted {
+                            p.bounds = p.bounds.offset(delta_dev)
+                            p.content_mask = p.content_mask.offset(delta_dev)
+                        }
+                        p.content_mask = p.content_mask.intersect(dev_clip)
+                        self.atlas.touch_texture(p.tile.texture_id)
+                        _ = self.scene.insert_poly_sprite(p)
+                    }
+                },
+                PrimitiveKind.Surface => {
+                    for i in b.start..bend {
+                        var s = src.surfaces[i]
+                        if shifted {
+                            s.bounds = s.bounds.offset(delta_dev)
+                            s.content_mask = s.content_mask.offset(delta_dev)
+                        }
+                        s.content_mask = s.content_mask.intersect(dev_clip)
+                        _ = self.scene.insert_surface(s)
+                    }
+                },
+                PrimitiveKind.Path => {
+                    for i in b.start..bend {
+                        let p = src.paths[i]
+                        var verts = List<PathVertex>()
+                        for vi in p.vertex_start..(p.vertex_start + p.vertex_count) {
+                            var v = src.path_vertices[vi]
+                            if shifted {
+                                v.x += delta_dev.x
+                                v.y += delta_dev.y
+                            }
+                            verts.push(v)
+                        }
+                        let bp = BuiltPath {
+                            bounds: if shifted { p.bounds.offset(delta_dev) } else { p.bounds },
+                            vertices: verts,
+                        }
+                        let shifted_mask = if shifted { p.content_mask.offset(delta_dev) } else { p.content_mask }
+                        let mask = shifted_mask.intersect(dev_clip)
+                        _ = self.scene.insert_path(bp, mask, p.background)
+                    }
+                },
+            }
+        }
+    }
+
+    fn skip_subtree_layout_ids(self, el: Element, node_cursor: mut usize) {
+        if el.props.extra.len() > 0usize {
+            if let vk = el.props.extra[0].view_cache_key {
+                if self.layout_reused_keys.contains(vk) {
+                    return
+                }
+            }
+        }
+        for c in el.children {
+            node_cursor += 1
+            self.skip_subtree_layout_ids(c, mut node_cursor)
+        }
+    }
+
+    fn hash_str_u64(s: String) -> u64 {
+        var h: u64 = 14695981039346656037u64
+        for b in s.to_bytes() {
+            h = (h ^ u64(b)) * 1099511628211u64
+        }
+        return h
+    }
+
+    fn compute_object_fit_bounds(src_w: f32, src_h: f32, dst: Bounds, fit: ObjectFit) -> Bounds {
+        if src_w <= 0.0f32 or src_h <= 0.0f32 or dst.is_empty() {
+            return dst
+        }
+        return match fit {
+            ObjectFit.Fill => dst,
+            ObjectFit.None => Bounds.new(
+                dst.left() + (dst.width() - src_w) * 0.5f32,
+                dst.top() + (dst.height() - src_h) * 0.5f32,
+                src_w,
+                src_h,
+            ),
+            ObjectFit.Cover => {
+                let s = max_f32(dst.width() / src_w, dst.height() / src_h)
+                let w = src_w * s
+                let h = src_h * s
+                Bounds.new(dst.left() + (dst.width() - w) * 0.5f32, dst.top() + (dst.height() - h) * 0.5f32, w, h)
+            },
+            ObjectFit.ScaleDown => {
+                let s = min_f32(1.0f32, min_f32(dst.width() / src_w, dst.height() / src_h))
+                let w = src_w * s
+                let h = src_h * s
+                Bounds.new(dst.left() + (dst.width() - w) * 0.5f32, dst.top() + (dst.height() - h) * 0.5f32, w, h)
+            },
+            _ => {
+                let s = min_f32(dst.width() / src_w, dst.height() / src_h)
+                let w = src_w * s
+                let h = src_h * s
+                Bounds.new(dst.left() + (dst.width() - w) * 0.5f32, dst.top() + (dst.height() - h) * 0.5f32, w, h)
+            },
+        }
+    }
+
+    fn paint_img(mut self, source: ImageSource, fit: ObjectFit, grayscale: bool, bounds: Bounds, dev_clip: Bounds, radii: Corners, opacity: f32) {
+        let scale = self.scale_factor
+        let cache_key = match source {
+            ImageSource.Rgba { key, .. } => key.copy(),
+            ImageSource.Bytes { key, .. } => key.copy(),
+            ImageSource.Path(p) => p.copy(),
+            ImageSource.Uri(u) => u.copy(),
+        }
+        // Fast path: reuse cached atlas tile without re-reading disk or re-decoding image bytes.
+        if let dims = self.image_dims_cache.get(cache_key) {
+            let fast_key = AtlasKey {
+                namespace_id: 2u32,
+                primary_id: Window.hash_str_u64(cache_key),
+                secondary_id: u64(u32.wrap(dims.width)) * 65536u64 + u64(u32.wrap(dims.height)),
+                subpixel_bits: 0u32,
+            }
+            if let existing_tile = self.atlas.touch(fast_key) {
+                let fitted = Window.compute_object_fit_bounds(f32.nearest(dims.width), f32.nearest(dims.height), bounds, fit).scale(scale)
+                _ = self.scene.insert_poly_sprite(PolychromeSprite {
+                    grayscale,
+                    opacity,
+                    bounds: fitted,
+                    content_mask: dev_clip,
+                    corner_radii: radii,
+                    tile: existing_tile,
+                })
+                return
+            }
+        }
+
+        var decoded_w: i32 = 0
+        var decoded_h: i32 = 0
+        var rgba = List<u8>()
+        match source {
+            ImageSource.Rgba { width, height, pixels, .. } => {
+                decoded_w = width
+                decoded_h = height
+                rgba = pixels.copy()
+            },
+            ImageSource.Bytes { data, .. } => {
+                if let ok(img) = decode_image_bytes(data) {
+                    decoded_w = img.width
+                    decoded_h = img.height
+                    rgba = img.rgba_pixels
+                }
+            },
+            ImageSource.Path(p) => {
+                if let loader = self.asset_loader {
+                    if let file_bytes = loader(p) {
+                        if let ok(img) = decode_image_bytes(file_bytes) {
+                            decoded_w = img.width
+                            decoded_h = img.height
+                            rgba = img.rgba_pixels
+                        }
+                    }
+                }
+            },
+            ImageSource.Uri(_) => {},
+        }
+        if decoded_w <= 0 or decoded_h <= 0 or rgba.len() < usize.wrap(decoded_w * decoded_h * 4) {
+            return
+        }
+        self.image_dims_cache.insert(cache_key.copy(), IntSize.new(decoded_w, decoded_h))
+        let key = AtlasKey {
+            namespace_id: 2u32,
+            primary_id: Window.hash_str_u64(cache_key),
+            secondary_id: u64(u32.wrap(decoded_w)) * 65536u64 + u64(u32.wrap(decoded_h)),
+            subpixel_bits: 0u32,
+        }
+        if let tile = self.atlas.get_or_insert(key, AtlasTextureKind.Polychrome, IntSize.new(decoded_w, decoded_h), rgba) {
+            let fitted = Window.compute_object_fit_bounds(f32.nearest(decoded_w), f32.nearest(decoded_h), bounds, fit).scale(scale)
+            _ = self.scene.insert_poly_sprite(PolychromeSprite {
+                grayscale,
+                opacity,
+                bounds: fitted,
+                content_mask: dev_clip,
+                corner_radii: radii,
+                tile,
+            })
+        }
+    }
+
+    fn paint_svg(mut self, svg_key: String, bytes: List<u8>, transform: Transformation, bounds: Bounds, dev_clip: Bounds, radii: Corners, tint: Rgba, opacity: f32) {
+        let scale = self.scale_factor
+        let w = max_f32(1.0f32, (bounds.width() * scale).ceil())
+        let h = max_f32(1.0f32, (bounds.height() * scale).ceil())
+        let iw = i32.saturate(w)
+        let ih = i32.saturate(h)
+        if iw <= 0 or ih <= 0 or bytes.len() == 0 {
+            return
+        }
+        let xform_tag = "{svg_key}@{i32.round(transform.rotate * 100.0f32)}:{i32.round(transform.scale.width * 100.0f32)}:{i32.round(transform.scale.height * 100.0f32)}:{i32.round(tint.r * 255.0f32)}:{i32.round(tint.g * 255.0f32)}:{i32.round(tint.b * 255.0f32)}"
+        let key = AtlasKey {
+            namespace_id: 3u32,
+            primary_id: Window.hash_str_u64(xform_tag),
+            secondary_id: u64(u32.wrap(iw)) * 65536u64 + u64(u32.wrap(ih)),
+            subpixel_bits: 0u32,
+        }
+        let tile_opt = if let existing = self.atlas.touch(key) {
+            some(existing)
+        } else {
+            let px = rasterize_svg_rgba(bytes, iw, ih, tint, transform)
+            self.atlas.get_or_insert(key, AtlasTextureKind.Polychrome, IntSize.new(iw, ih), px)
+        }
+        if let tile = tile_opt {
+            _ = self.scene.insert_poly_sprite(PolychromeSprite {
+                grayscale: false,
+                opacity,
+                bounds: bounds.scale(scale),
+                content_mask: dev_clip,
+                corner_radii: radii,
+                tile,
+            })
+        }
+    }
+
+    fn try_emit_cached_painted_text(
+        cache: Map<u64, CachedPaintedText>,
+        pkey: u64,
+        cur_agen: u64,
+        text: String,
+        style: TextStyle,
+        fs_q: i32,
+        wrap_q: i32,
+        weight_q: i32,
+        style_u8: u8,
+        clamp_q: i32,
+        overflow_u8: u8,
+        scale_q: i32,
+        lh_q: i32,
+        align_u8: u8,
+        bounds_w_q: i32,
+        ox_dev: f32,
+        oy_dev: f32,
+        lh: f32,
+        scale: f32,
+        dev_clip: Bounds,
+        atlas: mut SoftwareAtlas,
+        scene: mut Scene,
+    ) -> bool {
+        let entry = cache.find(pkey) else { return false }
+        if entry.atlas_gen != cur_agen or entry.fs_q != fs_q or entry.wrap_q != wrap_q or
+            entry.weight_q != weight_q or entry.style_u8 != style_u8 or entry.clamp_q != clamp_q or
+            entry.overflow_u8 != overflow_u8 or entry.scale_q != scale_q or entry.lh_q != lh_q or
+            entry.align_u8 != align_u8 or entry.bounds_w_q != bounds_w_q or
+            entry.family != style.font_family or entry.text != text {
+            return false
+        }
+        for tid in entry.touched_textures {
+            atlas.touch_texture(tid)
+        }
+        if let tbg = style.background_color {
+            if not tbg.is_transparent() {
+                for lm in entry.lines_meta {
+                    if lm.width_dev > 0.0f32 {
+                        _ = scene.insert_quad(Quad {
+                            bounds: Bounds.new(ox_dev + lm.align_dx_dev, oy_dev + lm.y_off_dev, lm.width_dev, lh * scale),
+                            content_mask: dev_clip,
+                            background: Background.solid(tbg),
+                        })
+                    }
+                }
+            }
+        }
+        for cg in entry.glyphs {
+            if cg.is_emoji {
+                _ = scene.insert_poly_sprite(PolychromeSprite {
+                    bounds: Bounds.new(ox_dev + cg.dx, oy_dev + cg.dy, cg.gw, cg.gh),
+                    content_mask: dev_clip,
+                    opacity: style.color.a,
+                    grayscale: false,
+                    tile: cg.tile,
+                })
+            } else {
+                _ = scene.insert_mono_sprite(MonochromeSprite {
+                    bounds: Bounds.new(ox_dev + cg.dx, oy_dev + cg.dy, cg.gw, cg.gh),
+                    content_mask: dev_clip,
+                    color: style.color,
+                    tile: cg.tile,
+                })
+            }
+        }
+        if let ul = style.underline {
+            for lm in entry.lines_meta {
+                _ = scene.insert_underline(Underline {
+                    wavy: ul.wavy,
+                    bounds: Bounds.new(ox_dev + lm.align_dx_dev, oy_dev + lm.y_off_dev + (lh - 2.0f32) * scale, lm.width_dev, max_f32(1.0f32, ul.thickness * scale)),
+                    content_mask: dev_clip,
+                    color: ul.color ?? style.color,
+                    thickness: ul.thickness * scale,
+                })
+            }
+        }
+        if let st_line = style.strikethrough {
+            for lm in entry.lines_meta {
+                _ = scene.insert_quad(Quad {
+                    bounds: Bounds.new(ox_dev + lm.align_dx_dev, oy_dev + lm.y_off_dev + (lh * 0.5f32) * scale, lm.width_dev, max_f32(1.0f32, st_line.thickness * scale)),
+                    content_mask: dev_clip,
+                    background: Background.solid(st_line.color ?? style.color),
+                })
+            }
+        }
+        return true
+    }
+
+    fn paint_text<TS: TextSystem>(mut self, text: String, bounds: Bounds, clip: Bounds, style: TextStyle, highlights: List<HighlightRange>, text_system: mut TS) {
+        if text.len() == 0 {
+            return
+        }
+        let scale = self.scale_factor
+        let fs = style.font_size_px(self.rem_size)
+        let lh = style.line_height_px(self.rem_size)
+        let wrap_w: f32? = if style.white_space == WhiteSpace.Nowrap { none } else if bounds.width() > 0.0f32 { some(bounds.width()) } else { none }
+        let dev_clip = clip.scale(scale)
+
+        // Flat cached-sprite fast path for plain text (zero WrappedLine/ShapedLine copies, zero per-glyph Map lookups!)
+        if highlights.len() == 0usize {
+            let fs_q = i32.saturate(fs * 16.0f32)
+            let wrap_q = if let ww = wrap_w { i32.saturate(ww * 4.0f32) } else { -1 }
+            let weight_q = i32.saturate(style.font_weight)
+            let style_u8 = u8(style.font_style)
+            let clamp_q = if let lc = style.line_clamp { lc } else { -1 }
+            let overflow_u8 = u8(style.text_overflow)
+            let scale_q = i32.saturate(scale * 4.0f32)
+            let lh_q = i32.saturate(lh * 16.0f32)
+            let align_u8 = u8(style.text_align)
+            let bounds_w_q = if align_u8 == 0u8 { -1 } else { i32.saturate(bounds.width() * 4.0f32) }
+            var pkey = Window.hash_text_wrap_key(text, style.font_family, fs_q, wrap_q, weight_q, style_u8, clamp_q, overflow_u8)
+            pkey = (pkey ^ u64(u32.wrap(scale_q))) * 1099511628211u64
+            pkey = (pkey ^ u64(u32.wrap(lh_q))) * 1099511628211u64
+            pkey = (pkey ^ u64(align_u8)) * 1099511628211u64
+            pkey = (pkey ^ u64(u32.wrap(bounds_w_q))) * 1099511628211u64
+            let ox_dev = bounds.left() * scale
+            let oy_dev = bounds.top() * scale
+            let cur_agen = self.atlas.recycle_generation
+
+            if Window.try_emit_cached_painted_text(
+                self.painted_text_cache,
+                pkey,
+                cur_agen,
+                text,
+                style,
+                fs_q,
+                wrap_q,
+                weight_q,
+                style_u8,
+                clamp_q,
+                overflow_u8,
+                scale_q,
+                lh_q,
+                align_u8,
+                bounds_w_q,
+                ox_dev,
+                oy_dev,
+                lh,
+                scale,
+                dev_clip,
+                mut self.atlas,
+                mut self.scene,
+            ) {
+                return
+            }
+
+            // Cache miss: build flat CachedPaintedText and emit in one pass
+            let wrapped = self.get_or_wrap_plain_text(mut text_system, text, style, fs, wrap_w)
+            var lines_meta = List<CachedPaintedLineMeta>()
+            var cached_glyphs = List<CachedGlyphSprite>()
+            var touched = List<AtlasTextureId>()
+            lines_meta.reserve(wrapped.lines.len())
+            cached_glyphs.reserve(text.len())
+
+            for li in 0usize..wrapped.lines.len() {
+                let line = wrapped.lines[li].copy()
+                let y_off = f32.nearest(li) * lh
+                let align_dx = match style.text_align {
+                    TextAlign.Center => max_f32(0.0f32, (bounds.width() - line.width) * 0.5f32),
+                    TextAlign.Right => max_f32(0.0f32, bounds.width() - line.width),
+                    _ => 0.0f32,
+                }
+                let lm = CachedPaintedLineMeta {
+                    align_dx_dev: align_dx * scale,
+                    width_dev: line.width * scale,
+                    y_off_dev: y_off * scale,
+                }
+                lines_meta.push(lm)
+                if let tbg = style.background_color {
+                    if not tbg.is_transparent() and lm.width_dev > 0.0f32 {
+                        _ = self.scene.insert_quad(Quad {
+                            bounds: Bounds.new(ox_dev + lm.align_dx_dev, oy_dev + lm.y_off_dev, lm.width_dev, lh * scale),
+                            content_mask: dev_clip,
+                            background: Background.solid(tbg),
+                        })
+                    }
+                }
+                for run in line.runs {
+                    for g in run.glyphs {
+                        let is_ws = if g.index < line.text.len() {
+                            let b = line.text.byte_at(g.index)
+                            b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8
+                        } else {
+                            false
+                        }
+                        if is_ws { continue }
+                        let gparams = GlyphRasterParams {
+                            font_id: run.font_id,
+                            glyph: g.glyph,
+                            font_size: fs,
+                            scale_factor: scale,
+                            is_emoji: g.is_emoji,
+                        }
+                        let gb_key = (u64(u32.wrap(run.font_id.id)) << 44u64) ^ (u64(g.glyph.id) << 16u64) ^ u64(u32.wrap(i32.saturate(fs * 10.0f32)) * 16u32 + u32.wrap(i32.saturate(scale * 4.0f32))) ^ (if g.is_emoji { 0x8000000000000000u64 } else { 0u64 })
+                        let rbounds = if let cb = self.glyph_bounds_cache.get(gb_key) {
+                            cb
+                        } else {
+                            let rb = text_system.raster_bounds(gparams)
+                            if self.glyph_bounds_cache.len() >= 4096usize {
+                                self.glyph_bounds_cache.clear()
+                            }
+                            self.glyph_bounds_cache.insert(gb_key, rb)
+                            rb
+                        }
+                        if rbounds.width <= 0 or rbounds.height <= 0 { continue }
+                        let ns_id: u32 = if g.is_emoji { 4u32 } else { 1u32 }
+                        let key = AtlasKey {
+                            namespace_id: ns_id,
+                            primary_id: u64(u32.wrap(run.font_id.id)),
+                            secondary_id: u64(g.glyph.id),
+                            subpixel_bits: u32.wrap(i32.saturate(fs * 10.0f32)) * 16u32 + u32.wrap(i32.saturate(scale * 4.0f32)),
+                        }
+                        let tex_kind = if g.is_emoji { AtlasTextureKind.Polychrome } else { AtlasTextureKind.Monochrome }
+                        let tile_opt = if let existing = self.atlas.touch(key) {
+                            some(existing)
+                        } else {
+                            let mask = text_system.rasterize_glyph(gparams, rbounds)
+                            self.atlas.get_or_insert(key, tex_kind, IntSize.new(rbounds.width, rbounds.height), mask)
+                        }
+                        if let tile = tile_opt {
+                            var seen_tex = false
+                            for tt in touched {
+                                if tt == tile.texture_id { seen_tex = true; break }
+                            }
+                            if not seen_tex { touched.push(tile.texture_id) }
+                            let dx = (align_dx + g.position.x) * scale + f32.nearest(rbounds.x)
+                            let dy = (y_off + line.ascent + g.position.y) * scale + f32.nearest(rbounds.y)
+                            let gw = max_f32(1.0f32, f32.nearest(rbounds.width))
+                            let gh = max_f32(1.0f32, f32.nearest(rbounds.height))
+                            cached_glyphs.push(CachedGlyphSprite { dx, dy, gw, gh, is_emoji: g.is_emoji, tile })
+                            if g.is_emoji {
+                                _ = self.scene.insert_poly_sprite(PolychromeSprite {
+                                    bounds: Bounds.new(ox_dev + dx, oy_dev + dy, gw, gh),
+                                    content_mask: dev_clip,
+                                    opacity: style.color.a,
+                                    grayscale: false,
+                                    tile,
+                                })
+                            } else {
+                                _ = self.scene.insert_mono_sprite(MonochromeSprite {
+                                    bounds: Bounds.new(ox_dev + dx, oy_dev + dy, gw, gh),
+                                    content_mask: dev_clip,
+                                    color: style.color,
+                                    tile,
+                                })
+                            }
+                        }
+                    }
+                }
+                if let ul = style.underline {
+                    _ = self.scene.insert_underline(Underline {
+                        wavy: ul.wavy,
+                        bounds: Bounds.new(ox_dev + lm.align_dx_dev, oy_dev + lm.y_off_dev + (lh - 2.0f32) * scale, lm.width_dev, max_f32(1.0f32, ul.thickness * scale)),
+                        content_mask: dev_clip,
+                        color: ul.color ?? style.color,
+                        thickness: ul.thickness * scale,
+                    })
+                }
+                if let st_line = style.strikethrough {
+                    _ = self.scene.insert_quad(Quad {
+                        bounds: Bounds.new(ox_dev + lm.align_dx_dev, oy_dev + lm.y_off_dev + (lh * 0.5f32) * scale, lm.width_dev, max_f32(1.0f32, st_line.thickness * scale)),
+                        content_mask: dev_clip,
+                        background: Background.solid(st_line.color ?? style.color),
+                    })
+                }
+            }
+            if self.painted_text_cache.len() >= 1024usize {
+                self.painted_text_cache.clear()
+            }
+            self.painted_text_cache.insert(pkey, CachedPaintedText {
+                text: text.copy(),
+                family: style.font_family.copy(),
+                fs_q,
+                wrap_q,
+                weight_q,
+                style_u8,
+                clamp_q,
+                overflow_u8,
+                scale_q,
+                lh_q,
+                align_u8,
+                bounds_w_q,
+                atlas_gen: self.atlas.recycle_generation,
+                lines_meta,
+                glyphs: cached_glyphs,
+                touched_textures: touched,
+            })
+            return
+        }
+
+        let runs = build_text_runs(text.len(), style, highlights)
+        let wrapped = wrap_text(mut text_system, text, fs, runs, wrap_w, style.line_clamp, style.text_overflow)
+
+        for li in 0usize..wrapped.lines.len() {
+            let line = wrapped.lines[li].copy()
+            let line_y = bounds.top() + f32.nearest(li) * lh
+            let baseline_y = line_y + line.ascent
+            let align_dx = match style.text_align {
+                TextAlign.Center => max_f32(0.0f32, (bounds.width() - line.width) * 0.5f32),
+                TextAlign.Right => max_f32(0.0f32, bounds.width() - line.width),
+                _ => 0.0f32,
+            }
+            let line_x = bounds.left() + align_dx
+
+            if let tbg = style.background_color {
+                if not tbg.is_transparent() and line.width > 0.0f32 {
+                    _ = self.scene.insert_quad(Quad {
+                        bounds: Bounds.new(line_x * scale, line_y * scale, line.width * scale, lh * scale),
+                        content_mask: dev_clip,
+                        background: Background.solid(tbg),
+                    })
+                }
+            }
+
+            for run in line.runs {
+                for g in run.glyphs {
+                    let is_ws = if g.index < line.text.len() {
+                        let b = line.text.byte_at(g.index)
+                        b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8
+                    } else {
+                        false
+                    }
+                    let doc_idx = line.doc_byte_offset + g.index
+                    let gparams = GlyphRasterParams {
+                        font_id: run.font_id,
+                        glyph: g.glyph,
+                        font_size: fs,
+                        scale_factor: scale,
+                        is_emoji: g.is_emoji,
+                    }
+                    let gb_key = (u64(u32.wrap(run.font_id.id)) << 44u64) ^ (u64(g.glyph.id) << 16u64) ^ u64(u32.wrap(i32.saturate(fs * 10.0f32)) * 16u32 + u32.wrap(i32.saturate(scale * 4.0f32))) ^ (if g.is_emoji { 0x8000000000000000u64 } else { 0u64 })
+                    let rbounds = if let cb = self.glyph_bounds_cache.get(gb_key) {
+                        cb
+                    } else {
+                        let rb = text_system.raster_bounds(gparams)
+                        if self.glyph_bounds_cache.len() >= 4096usize {
+                            self.glyph_bounds_cache.clear()
+                        }
+                        self.glyph_bounds_cache.insert(gb_key, rb)
+                        rb
+                    }
+                    var glyph_color = style.color
+                    var highlight_bg: Rgba? = none
+                    var highlight_ul: UnderlineStyle? = none
+                    var highlight_strike: StrikethroughStyle? = none
+                    for hl in highlights {
+                        if doc_idx >= hl.start and doc_idx < hl.end {
+                            if let hc = hl.style.color { glyph_color = hc }
+                            if let hbg = hl.style.background_color { highlight_bg = some(hbg) }
+                            if let hul = hl.style.underline { highlight_ul = some(hul) }
+                            if let hst = hl.style.strikethrough { highlight_strike = some(hst) }
+                        }
+                    }
+                    let cell_x = (line_x + g.position.x) * scale
+                    let cell_w = max_f32(1.0f32, g.advance * scale)
+                    if let hbg = highlight_bg {
+                        if not hbg.is_transparent() {
+                            _ = self.scene.insert_quad(Quad {
+                                bounds: Bounds.new(cell_x, line_y * scale, cell_w, lh * scale),
+                                content_mask: dev_clip,
+                                background: Background.solid(hbg),
+                            })
+                        }
+                    }
+                    let gx = cell_x + f32.nearest(rbounds.x)
+                    let gy = (baseline_y + g.position.y) * scale + f32.nearest(rbounds.y)
+                    let gw = max_f32(1.0f32, f32.nearest(rbounds.width))
+                    let gh = max_f32(1.0f32, f32.nearest(rbounds.height))
+                    if not is_ws and rbounds.width > 0 and rbounds.height > 0 {
+                        let ns_id: u32 = if g.is_emoji { 4u32 } else { 1u32 }
+                        let key = AtlasKey {
+                            namespace_id: ns_id,
+                            primary_id: u64(u32.wrap(run.font_id.id)),
+                            secondary_id: u64(g.glyph.id),
+                            subpixel_bits: u32.wrap(i32.saturate(fs * 10.0f32)) * 16u32 + u32.wrap(i32.saturate(scale * 4.0f32)),
+                        }
+                        let tex_kind = if g.is_emoji { AtlasTextureKind.Polychrome } else { AtlasTextureKind.Monochrome }
+                        let tile_opt = if let existing = self.atlas.touch(key) {
+                            some(existing)
+                        } else {
+                            let mask = text_system.rasterize_glyph(gparams, rbounds)
+                            self.atlas.get_or_insert(key, tex_kind, IntSize.new(rbounds.width, rbounds.height), mask)
+                        }
+                        if let tile = tile_opt {
+                            if g.is_emoji {
+                                _ = self.scene.insert_poly_sprite(PolychromeSprite {
+                                    bounds: Bounds.new(gx, gy, gw, gh),
+                                    content_mask: dev_clip,
+                                    opacity: glyph_color.a,
+                                    grayscale: false,
+                                    tile,
+                                })
+                            } else {
+                                _ = self.scene.insert_mono_sprite(MonochromeSprite {
+                                    bounds: Bounds.new(gx, gy, gw, gh),
+                                    content_mask: dev_clip,
+                                    color: glyph_color,
+                                    tile,
+                                })
+                            }
+                        }
+                    }
+                    if let hul = highlight_ul {
+                        _ = self.scene.insert_underline(Underline {
+                            wavy: hul.wavy,
+                            bounds: Bounds.new(cell_x, (line_y + lh - 2.0f32) * scale, max_f32(gw, cell_w), max_f32(1.0f32, hul.thickness * scale)),
+                            content_mask: dev_clip,
+                            color: hul.color ?? glyph_color,
+                            thickness: max_f32(1.0f32, hul.thickness * scale),
+                        })
+                    }
+                    if let hst = highlight_strike {
+                        _ = self.scene.insert_quad(Quad {
+                            bounds: Bounds.new(cell_x, (line_y + lh * 0.5f32) * scale, max_f32(gw, cell_w), max_f32(1.0f32, hst.thickness * scale)),
+                            content_mask: dev_clip,
+                            background: Background.solid(hst.color ?? glyph_color),
+                        })
+                    }
+                }
+            }
+            if let ul = style.underline {
+                _ = self.scene.insert_underline(Underline {
+                    wavy: ul.wavy,
+                    bounds: Bounds.new(line_x * scale, (line_y + lh - 2.0f32) * scale, line.width * scale, max_f32(1.0f32, ul.thickness * scale)),
+                    content_mask: dev_clip,
+                    color: ul.color ?? style.color,
+                    thickness: ul.thickness * scale,
+                })
+            }
+            if let st_line = style.strikethrough {
+                _ = self.scene.insert_quad(Quad {
+                    bounds: Bounds.new(line_x * scale, (line_y + lh * 0.5f32) * scale, line.width * scale, max_f32(1.0f32, st_line.thickness * scale)),
+                    content_mask: dev_clip,
+                    background: Background.solid(st_line.color ?? style.color),
+                })
+            }
+        }
+    }
+
+    fn sync_focused_element_from_focus(mut self) {
+        if let f = self.focus.focused {
+            var next_id: String? = none
+            if let eid = self.focus_id_to_element_id.find(f.id) {
+                next_id = some(eid.copy())
+            }
+            if let nid = next_id {
+                self.focused_element_id = some(nid)
+            }
+        } else {
+            self.focused_element_id = none
+        }
+    }
+
+    /// Dispatches a platform input event and returns any triggered UI commands.
+    pub fn dispatch_input(mut self, input: PlatformInput, keymap: Keymap) -> List<UiCommand> {
+        var cmds = List<UiCommand>()
+        match input {
+            PlatformInput.MouseMove(ev) => {
+                self.mouse_position = ev.position
+                var hit_id: String? = none
+                var hit_cursor = CursorStyle.Arrow
+                var dispatched_drag = false
+                if ev.pressed_button != none {
+                    if let drag_id = self.active_drag_id {
+                        var di = self.interactives.len()
+                        while di > 0 {
+                            di -= 1
+                            let rec = self.interactives[di].copy()
+                            if rec.id_key == drag_id {
+                                hit_id = some(rec.id_key.copy())
+                                hit_cursor = rec.cursor
+                                if let mtag = rec.on_mouse_move_tag {
+                                    if not rec.disabled {
+                                        let local_pos = Point.new(ev.position.x - rec.bounds.left(), ev.position.y - rec.bounds.top())
+                                        cmds.push(UiCommand {
+                                            kind: String("mouse_move"),
+                                            target_id: rec.id_key.copy(),
+                                            action_name: mtag.copy(),
+                                            payload: "{i32.round(local_pos.x)}:{i32.round(local_pos.y)}",
+                                            position: local_pos,
+                                            delta: Point.new(rec.bounds.width(), rec.bounds.height()),
+                                            modifiers: ev.modifiers,
+                                            pressed: true,
+                                        })
+                                        dispatched_drag = true
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+                if not dispatched_drag {
+                    var i = self.interactives.len()
+                    while i > 0 {
+                        i -= 1
+                        let rec = self.interactives[i].copy()
+                        if not rec.bounds.is_empty() and rec.bounds.contains(ev.position) {
+                            hit_id = some(rec.id_key.copy())
+                            hit_cursor = rec.cursor
+                            if let mtag = rec.on_mouse_move_tag {
+                                if not rec.disabled {
+                                    let local_pos = Point.new(ev.position.x - rec.bounds.left(), ev.position.y - rec.bounds.top())
+                                    cmds.push(UiCommand {
+                                        kind: String("mouse_move"),
+                                        target_id: rec.id_key.copy(),
+                                        action_name: mtag.copy(),
+                                        payload: "{i32.round(local_pos.x)}:{i32.round(local_pos.y)}",
+                                        position: local_pos,
+                                        delta: Point.new(rec.bounds.width(), rec.bounds.height()),
+                                        modifiers: ev.modifiers,
+                                        pressed: ev.pressed_button != none,
+                                    })
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+                if hit_id != self.hovered_id or hit_cursor != self.hovered_cursor {
+                    self.hovered_id = hit_id
+                    self.hovered_cursor = hit_cursor
+                    self.dirty = true
+                }
+            },
+            PlatformInput.MouseDown(ev) => {
+                self.mouse_position = ev.position
+                var top_click_id: String? = none
+                var top_focus_id: String? = none
+                var top_focus_handle: u64? = none
+                var top_focus_handle_id: String? = none
+                var top_drag_id: String? = none
+                var dispatched_down = false
+                var i = self.interactives.len()
+                while i > 0 {
+                    i -= 1
+                    let rec = self.interactives[i].copy()
+                    if not rec.bounds.is_empty() and rec.bounds.contains(ev.position) {
+                        if not rec.disabled {
+                            if top_focus_handle == none and rec.focus_id != none {
+                                top_focus_handle = rec.focus_id
+                                top_focus_handle_id = some(rec.id_key.copy())
+                            }
+                            if top_click_id == none {
+                                if top_focus_id == none and (rec.focus_id != none or rec.on_click_tag != none or rec.on_mouse_down_tag != none) {
+                                    top_focus_id = some(rec.id_key.copy())
+                                }
+                                if rec.on_click_tag != none {
+                                    top_click_id = some(rec.id_key.copy())
+                                }
+                                if top_drag_id == none and (rec.on_mouse_move_tag != none or rec.on_mouse_down_tag != none) {
+                                    top_drag_id = some(rec.id_key.copy())
+                                }
+                                if not dispatched_down {
+                                    if let dtag = rec.on_mouse_down_tag {
+                                        let local_pos = Point.new(ev.position.x - rec.bounds.left(), ev.position.y - rec.bounds.top())
+                                        cmds.push(UiCommand {
+                                            kind: String("mouse_down"),
+                                            target_id: rec.id_key.copy(),
+                                            action_name: dtag.copy(),
+                                            payload: "{i32.round(local_pos.x)}:{i32.round(local_pos.y)}",
+                                            position: local_pos,
+                                            delta: Point.new(rec.bounds.width(), rec.bounds.height()),
+                                            modifiers: ev.modifiers,
+                                            pressed: true,
+                                        })
+                                        dispatched_down = true
+                                    }
+                                }
+                            }
+                        }
+                        if rec.block_mouse {
+                            break
+                        }
+                        if top_click_id != none and top_focus_handle != none {
+                            break
+                        }
+                    }
+                }
+                let resolved_focus_id = top_click_id ?? top_focus_handle_id ?? top_focus_id
+                self.pressed_id = resolved_focus_id.copy()
+                self.active_drag_id = top_drag_id
+                if let fid_str = resolved_focus_id {
+                    self.focused_element_id = some(fid_str)
+                    self.dirty = true
+                } else {
+                    if self.focused_element_id != none or self.focus.focused != none {
+                        self.focused_element_id = none
+                        self.focus.blur()
+                        self.dirty = true
+                    }
+                }
+                if let fh = top_focus_handle {
+                    self.focus.focus(FocusId { id: fh }, false)
+                    self.dirty = true
+                } else if self.focus.focused != none {
+                    self.focus.blur()
+                    self.dirty = true
+                }
+            },
+            PlatformInput.MouseUp(ev) => {
+                self.mouse_position = ev.position
+                let was_pressed = self.pressed_id.copy()
+                self.pressed_id = none
+                self.active_drag_id = none
+                self.dirty = true
+                if ev.button == MouseButton.Left {
+                    var i = self.interactives.len()
+                    while i > 0 {
+                        i -= 1
+                        let rec = self.interactives[i].copy()
+                        if not rec.bounds.is_empty() and rec.bounds.contains(ev.position) {
+                            if not rec.disabled {
+                                if let tag = rec.on_click_tag {
+                                    if was_pressed == none or was_pressed == some(rec.id_key.copy()) {
+                                        cmds.push(UiCommand {
+                                            kind: String("click"),
+                                            target_id: rec.id_key.copy(),
+                                            action_name: tag.copy(),
+                                            payload: rec.on_click_payload.copy(),
+                                            position: ev.position,
+                                            modifiers: ev.modifiers,
+                                        })
+                                        break
+                                    }
+                                }
+                            }
+                            if rec.block_mouse {
+                                // Stop traversal after the modal backdrop so clicks never reach elements behind it.
+                                break
+                            }
+                        }
+                    }
+                }
+            },
+            PlatformInput.ScrollWheel(ev) => {
+                var i = self.interactives.len()
+                while i > 0 {
+                    i -= 1
+                    let rec = self.interactives[i].copy()
+                    if not rec.bounds.is_empty() and rec.bounds.contains(ev.position) {
+                        if rec.block_mouse {
+                            break
+                        }
+                        if rec.scrollable_x or rec.scrollable_y {
+                            let cur = self.scroll_offsets.get(rec.id_key) ?? Point.zero()
+                            let max_x = max_f32(0.0f32, rec.content_width - rec.viewport_width)
+                            let max_y = max_f32(0.0f32, rec.content_height - rec.viewport_height)
+                            let next_x = if rec.scrollable_x { clamp_f32(cur.x - ev.delta.x, 0.0f32, max_x) } else { cur.x }
+                            let next_y = if rec.scrollable_y { clamp_f32(cur.y - ev.delta.y, 0.0f32, max_y) } else { cur.y }
+                            self.scroll_offsets.insert(rec.id_key.copy(), Point.new(next_x, next_y))
+                            self.dirty = true
+                            cmds.push(UiCommand {
+                                kind: String("scroll"),
+                                target_id: rec.id_key.copy(),
+                                action_name: rec.on_scroll_tag.copy() ?? String("scroll"),
+                                payload: String(),
+                                position: ev.position,
+                                delta: ev.delta,
+                                modifiers: ev.modifiers,
+                            })
+                            break
+                        } else if let stag = rec.on_scroll_tag {
+                            cmds.push(UiCommand {
+                                kind: String("scroll"),
+                                target_id: rec.id_key.copy(),
+                                action_name: stag.copy(),
+                                payload: String(),
+                                position: ev.position,
+                                delta: ev.delta,
+                                modifiers: ev.modifiers,
+                            })
+                            break
+                        }
+                    }
+                }
+            },
+            PlatformInput.KeyDown(ev) => {
+                // Build context stack from focused dispatch node (via FocusHandle OR focused_element_id) or root.
+                var ctx_stack = List<KeyContext>()
+                var dispatch_node = if let f = self.focus.focused {
+                    self.dispatch_tree.node_for_focus(f.id)
+                } else {
+                    none
+                }
+                if dispatch_node == none {
+                    if let feid = self.focused_element_id {
+                        if let dn_idx = self.element_id_to_dispatch_node.get(feid) {
+                            dispatch_node = some(DispatchNodeId { id: dn_idx })
+                        }
+                    }
+                }
+                if dispatch_node == none and self.dispatch_tree.nodes.len() > 0 {
+                    dispatch_node = some(self.dispatch_tree.nodes[0].id)
+                }
+                if let dn = dispatch_node {
+                    ctx_stack = self.dispatch_tree.context_stack(dn)
+                }
+
+                self.pending_keystrokes.push(ev.keystroke.copy())
+                match keymap.match_keystrokes(self.pending_keystrokes, ctx_stack) {
+                    KeyMatchResult.Matched { action_name, action_payload } => {
+                        self.pending_keystrokes.clear()
+                        // Bubble strictly up `dispatch_tree.dispatch_path(dn)` from focused node to root (never routing to unrelated siblings!).
+                        var matched_target = String()
+                        var resolved_action = action_name.copy()
+                        var found_handler = false
+                        var ancestor_dns = Set<usize>()
+                        if let dn = dispatch_node {
+                            for anc in self.dispatch_tree.dispatch_path(dn) {
+                                ancestor_dns.insert(anc.id)
+                            }
+                        }
+                        if let feid = self.focused_element_id {
+                            for rec in self.interactives {
+                                if rec.id_key == feid and not rec.disabled {
+                                    for ab in rec.actions {
+                                        if ab.action_name == action_name {
+                                            matched_target = rec.id_key.copy()
+                                            resolved_action = ab.command_tag.copy()
+                                            found_handler = true
+                                            break
+                                        }
+                                    }
+                                }
+                                if found_handler { break }
+                            }
+                        }
+                        if not found_handler and ancestor_dns.len() > 0usize {
+                            var ai = self.interactives.len()
+                            while ai > 0 {
+                                ai -= 1
+                                let rec = self.interactives[ai].copy()
+                                if not rec.disabled {
+                                    if let rec_dn = self.element_id_to_dispatch_node.get(rec.id_key) {
+                                        if ancestor_dns.contains(rec_dn) {
+                                            for ab in rec.actions {
+                                                if ab.action_name == action_name {
+                                                    matched_target = rec.id_key.copy()
+                                                    resolved_action = ab.command_tag.copy()
+                                                    found_handler = true
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if found_handler { break }
+                            }
+                        }
+                        cmds.push(UiCommand {
+                            kind: String("action"),
+                            target_id: matched_target,
+                            action_name: resolved_action,
+                            payload: action_payload,
+                        })
+                    },
+                    KeyMatchResult.Pending => {},
+                    KeyMatchResult.None => {
+                        self.pending_keystrokes.clear()
+                        // Built-in Tab focus navigation when no keybinding consumes Tab.
+                        if ev.keystroke.key.to_lower_root() == "tab" {
+                            if ev.keystroke.modifiers.shift {
+                                _ = self.focus.focus_prev()
+                            } else {
+                                _ = self.focus.focus_next()
+                            }
+                            self.sync_focused_element_from_focus()
+                            self.dirty = true
+                        } else {
+                            let focused_target = self.focused_element_id.copy() ?? String()
+                            cmds.push(UiCommand {
+                                kind: String("key_down"),
+                                target_id: focused_target,
+                                action_name: ev.keystroke.key.copy(),
+                                payload: ev.keystroke.key_char.copy() ?? String(),
+                                modifiers: ev.keystroke.modifiers,
+                            })
+                        }
+                    },
+                }
+            },
+            _ => {},
+        }
+        return cmds
+    }
+
+    /// Dispatches an accessibility action against a node by ID.
+    pub fn dispatch_ax_action(mut self, node_id: String, action: AccessibilityAction) -> List<UiCommand> {
+        var cmds = List<UiCommand>()
+        for rec in self.interactives {
+            if rec.id_key == node_id and not rec.disabled {
+                if action == AccessibilityAction.Focus {
+                    self.focused_element_id = some(rec.id_key.copy())
+                    if let fid = rec.focus_id {
+                        self.focus.focus(FocusId { id: fid }, true)
+                    } else if self.focus.focused != none {
+                        self.focus.blur()
+                    }
+                    self.dirty = true
+                } else if action == AccessibilityAction.Press {
+                    if let tag = rec.on_click_tag {
+                        cmds.push(UiCommand {
+                            kind: String("click"),
+                            target_id: rec.id_key.copy(),
+                            action_name: tag.copy(),
+                            payload: rec.on_click_payload.copy(),
+                            position: rec.bounds.center(),
+                        })
+                    }
+                } else if action == AccessibilityAction.Increment or action == AccessibilityAction.Decrement or action == AccessibilityAction.Expand or action == AccessibilityAction.Collapse {
+                    let act_tag = match action {
+                        AccessibilityAction.Increment => String("ax_increment"),
+                        AccessibilityAction.Decrement => String("ax_decrement"),
+                        AccessibilityAction.Expand => String("ax_expand"),
+                        _ => String("ax_collapse"),
+                    }
+                    let fallback_tag = rec.on_click_tag.copy() ?? act_tag.copy()
+                    cmds.push(UiCommand {
+                        kind: String("ax_action"),
+                        target_id: rec.id_key.copy(),
+                        action_name: fallback_tag,
+                        payload: act_tag,
+                        position: rec.bounds.center(),
+                    })
+                }
+                break
+            }
+        }
+        return cmds
+    }
+
+    /// Captures the current scene as RGBA8 software-rendered pixels (including any registered surfaces).
+    pub fn capture_software_frame(self) -> SoftwarePixels {
+        let w = i32.saturate((self.size.width * self.scale_factor).ceil())
+        let h = i32.saturate((self.size.height * self.scale_factor).ceil())
+        return rasterize_scene_with_surfaces(self.scene, self.atlas, self.surfaces, w, h)
+    }
+}
+
+fn build_text_runs(text_len: usize, style: TextStyle, highlights: List<HighlightRange>) -> List<TextRun> {
+    var out = List<TextRun>()
+    if text_len == 0usize {
+        return out
+    }
+    let base_font = style.font()
+    // Collect sorted split boundaries from highlights that override font weight or style
+    var cuts = List<usize>()
+    cuts.push(0usize)
+    cuts.push(text_len)
+    for hl in highlights {
+        if hl.style.font_weight != none or hl.style.font_style != none {
+            let s = if hl.start < text_len { hl.start } else { text_len }
+            let e = if hl.end < text_len { hl.end } else { text_len }
+            if s > 0usize and s < text_len { cuts.push(s) }
+            if e > 0usize and e < text_len { cuts.push(e) }
+        }
+    }
+    if cuts.len() == 2usize {
+        out.push(TextRun { len: text_len, font: base_font, color: style.color })
+        return out
+    }
+    cuts.sort()
+    for i in 0usize..(cuts.len() - 1usize) {
+        let a = cuts[i]
+        let b = cuts[i + 1usize]
+        if b <= a { continue }
+        var f = base_font.copy()
+        var c = style.color
+        for hl in highlights {
+            if a >= hl.start and a < hl.end {
+                if let fw = hl.style.font_weight { f.weight = fw }
+                if let fs = hl.style.font_style { f.style = fs }
+                if let hc = hl.style.color { c = hc }
+            }
+        }
+        out.push(TextRun { len: b - a, font: f, color: c })
+    }
+    return out
+}
+
+fn extract_label_text(el: Element) -> String {
+    return match el.kind {
+        ElementKind.Text(s) => s.copy(),
+        ElementKind.StyledText { text, .. } => text.copy(),
+        _ => {
+            var acc = String()
+            for c in el.children {
+                match c.kind {
+                    ElementKind.Text(s) => {
+                        if acc.len() > 0 { acc.push_str(" ") }
+                        acc.push_str(s)
+                    },
+                    _ => {},
+                }
+            }
+            acc
+        },
+    }
+}
+
+@test
+fn test_window_pipeline_and_click_dispatch() {
+    var win = Window.new(1u64, WindowOptions.default_options("Test"))
+    win.resize(320.0f32, 200.0f32, 1.0f32)
+    let btn = Element.div().id("btn").w_px(100.0f32).h_px(40.0f32).bg(rgb(0x3b82f6u32)).role(AccessibilityRole.Button).aria_label("Click Me").on_click("increment", "1").text_child("Click Me")
+    let tree = Element.div().size_full().flex_col().p_2().child(btn)
+    // Minimal local text system for unit test
+    var ts = LocalTestTextSystem()
+    win.draw(tree, mut ts, 0i64)
+    assert(win.profile.primitives > 0)
+    assert(win.ax_tree.find_by_role(AccessibilityRole.Button).len() == 1)
+    let km = Keymap.new()
+    _ = win.dispatch_input(PlatformInput.MouseDown(MouseDownEvent { position: Point.new(30.0f32, 20.0f32) }), km)
+    let cmds = win.dispatch_input(PlatformInput.MouseUp(MouseUpEvent { position: Point.new(30.0f32, 20.0f32) }), km)
+    assert(cmds.len() == 1 and cmds[0].action_name == "increment")
+}
+
+struct LocalTestTextSystem {}
+
+impl TextSystem for LocalTestTextSystem {
+    fn resolve_font(mut self, font: Font) -> FontId {
+        _ = font
+        return FontId { id: 1 }
+    }
+    fn font_metrics(self, font_id: FontId) -> FontMetrics {
+        _ = font_id
+        return FontMetrics()
+    }
+    fn glyph_for_char(self, font_id: FontId, ch: u32) -> GlyphId? {
+        _ = font_id
+        return some(GlyphId { id: ch })
+    }
+    fn advance(self, font_id: FontId, glyph: GlyphId, font_size: f32) -> f32 {
+        _ = font_id
+        _ = glyph
+        return font_size * 0.6f32
+    }
+    fn shape_line(mut self, text: String, font_size: f32, runs: List<TextRun>) -> ShapedLine {
+        _ = runs
+        return shape_line_simple(text, font_size, FontId { id: 1 }, FontMetrics())
+    }
+    fn raster_bounds(self, params: GlyphRasterParams) -> IntBounds {
+        return IntBounds.new(0, 0, i32.saturate(params.font_size * 0.6f32), i32.saturate(params.font_size))
+    }
+    fn rasterize_glyph(self, params: GlyphRasterParams, bounds: IntBounds) -> List<u8> {
+        _ = params
+        var out = List<u8>()
+        for _i in 0usize..usize.wrap(bounds.width * bounds.height) { out.push(255u8) }
+        return out
+    }
+}

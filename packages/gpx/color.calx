@@ -1,0 +1,249 @@
+/// sRGB Rgba, Hsla, and Oklab color types and helpers.
+import std.math
+import geometry.{clamp_f32, max_f32, min_f32}
+
+pub struct Rgba {
+    pub r: f32 = 0.0f32
+    pub g: f32 = 0.0f32
+    pub b: f32 = 0.0f32
+    pub a: f32 = 0.0f32
+}
+
+pub struct Hsla {
+    pub h: f32 = 0.0f32
+    pub s: f32 = 0.0f32
+    pub l: f32 = 0.0f32
+    pub a: f32 = 1.0f32
+}
+
+pub struct Oklab {
+    pub l: f32 = 0.0f32
+    pub a: f32 = 0.0f32
+    pub b: f32 = 0.0f32
+    pub alpha: f32 = 1.0f32
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045f32 {
+        return c / 12.92f32
+    }
+    return f32.nearest(math.pow((f64(c) + 0.055) / 1.055, 2.4))
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let clamped = clamp_f32(c, 0.0f32, 1.0f32)
+    if clamped <= 0.0031308f32 {
+        return clamped * 12.92f32
+    }
+    return f32.nearest(1.055 * math.pow(f64(clamped), 1.0 / 2.4) - 0.055)
+}
+
+fn hue_channel(p: f32, q: f32, t_in: f32) -> f32 {
+    var t = t_in
+    if t < 0.0f32 {
+        t += 1.0f32
+    }
+    if t > 1.0f32 {
+        t -= 1.0f32
+    }
+    if t < 1.0f32 / 6.0f32 {
+        return p + (q - p) * 6.0f32 * t
+    }
+    if t < 0.5f32 {
+        return q
+    }
+    if t < 2.0f32 / 3.0f32 {
+        return p + (q - p) * (2.0f32 / 3.0f32 - t) * 6.0f32
+    }
+    return p
+}
+
+impl Rgba {
+    pub fn transparent() -> Rgba {
+        return Rgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+    }
+
+    pub fn black() -> Rgba {
+        return Rgba { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+    }
+
+    pub fn white() -> Rgba {
+        return Rgba { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+    }
+
+    pub fn new(r: f32, g: f32, b: f32, a: f32) -> Rgba {
+        return Rgba { r, g, b, a }
+    }
+
+    pub fn from_rgb(hex: u32) -> Rgba {
+        return Rgba {
+            r: f32.nearest((hex >> 16) & 0xFFu32) / 255.0f32,
+            g: f32.nearest((hex >> 8) & 0xFFu32) / 255.0f32,
+            b: f32.nearest(hex & 0xFFu32) / 255.0f32,
+            a: 1.0f32,
+        }
+    }
+
+    pub fn from_rgba(hex: u32) -> Rgba {
+        return Rgba {
+            r: f32.nearest((hex >> 24) & 0xFFu32) / 255.0f32,
+            g: f32.nearest((hex >> 16) & 0xFFu32) / 255.0f32,
+            b: f32.nearest((hex >> 8) & 0xFFu32) / 255.0f32,
+            a: f32.nearest(hex & 0xFFu32) / 255.0f32,
+        }
+    }
+
+    pub fn with_alpha(self, alpha: f32) -> Rgba {
+        return Rgba { r: self.r, g: self.g, b: self.b, a: alpha }
+    }
+
+    pub fn opacity(self, factor: f32) -> Rgba {
+        return Rgba { r: self.r, g: self.g, b: self.b, a: self.a * factor }
+    }
+
+    pub fn is_transparent(self) -> bool {
+        return self.a <= 0.0f32
+    }
+
+    pub fn to_hsla(self) -> Hsla {
+        let hi = max_f32(self.r, max_f32(self.g, self.b))
+        let lo = min_f32(self.r, min_f32(self.g, self.b))
+        let l = (hi + lo) * 0.5f32
+        var h = 0.0f32
+        var s = 0.0f32
+        let d = hi - lo
+        if d > 1e-6f32 {
+            s = if l > 0.5f32 { d / (2.0f32 - hi - lo) } else { d / (hi + lo) }
+            if hi == self.r {
+                h = (self.g - self.b) / d + (if self.g < self.b { 6.0f32 } else { 0.0f32 })
+            } else if hi == self.g {
+                h = (self.b - self.r) / d + 2.0f32
+            } else {
+                h = (self.r - self.g) / d + 4.0f32
+            }
+            h = h / 6.0f32
+        }
+        return Hsla { h, s, l, a: self.a }
+    }
+
+    /// Converts sRGB RGBA to Oklab using Björn Ottosson's published matrices.
+    pub fn to_oklab(self) -> Oklab {
+        let lr = f64(srgb_to_linear(self.r))
+        let lg = f64(srgb_to_linear(self.g))
+        let lb = f64(srgb_to_linear(self.b))
+        let l_c = math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+        let m_c = math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+        let s_c = math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+        return Oklab {
+            l: f32.nearest(0.2104542553 * l_c + 0.7936177850 * m_c - 0.0040720468 * s_c),
+            a: f32.nearest(1.9779984951 * l_c - 2.4285922050 * m_c + 0.4505937099 * s_c),
+            b: f32.nearest(0.0259040371 * l_c + 0.7827717662 * m_c - 0.8086757660 * s_c),
+            alpha: self.a,
+        }
+    }
+
+    pub fn lerp_srgb(self, other: Rgba, t: f32) -> Rgba {
+        let u = clamp_f32(t, 0.0f32, 1.0f32)
+        return Rgba {
+            r: self.r + (other.r - self.r) * u,
+            g: self.g + (other.g - self.g) * u,
+            b: self.b + (other.b - self.b) * u,
+            a: self.a + (other.a - self.a) * u,
+        }
+    }
+
+    pub fn lerp_oklab(self, other: Rgba, t: f32) -> Rgba {
+        let u = clamp_f32(t, 0.0f32, 1.0f32)
+        let c0 = self.to_oklab()
+        let c1 = other.to_oklab()
+        let mixed = Oklab {
+            l: c0.l + (c1.l - c0.l) * u,
+            a: c0.a + (c1.a - c0.a) * u,
+            b: c0.b + (c1.b - c0.b) * u,
+            alpha: c0.alpha + (c1.alpha - c0.alpha) * u,
+        }
+        return mixed.to_rgba()
+    }
+
+    pub fn to_rgba8(self) -> [u8; 4] {
+        return [
+            u8.wrap(i32.saturate(clamp_f32(self.r * 255.0f32 + 0.5f32, 0.0f32, 255.0f32))),
+            u8.wrap(i32.saturate(clamp_f32(self.g * 255.0f32 + 0.5f32, 0.0f32, 255.0f32))),
+            u8.wrap(i32.saturate(clamp_f32(self.b * 255.0f32 + 0.5f32, 0.0f32, 255.0f32))),
+            u8.wrap(i32.saturate(clamp_f32(self.a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32))),
+        ]
+    }
+}
+
+impl Hsla {
+    pub fn new(h: f32, s: f32, l: f32, a: f32) -> Hsla {
+        return Hsla { h, s, l, a }
+    }
+
+    pub fn opacity(self, factor: f32) -> Hsla {
+        return Hsla { h: self.h, s: self.s, l: self.l, a: self.a * factor }
+    }
+
+    pub fn to_rgba(self) -> Rgba {
+        if self.s <= 0.0f32 {
+            return Rgba { r: self.l, g: self.l, b: self.l, a: self.a }
+        }
+        let q = if self.l < 0.5f32 { self.l * (1.0f32 + self.s) } else { self.l + self.s - self.l * self.s }
+        let p = 2.0f32 * self.l - q
+        return Rgba {
+            r: hue_channel(p, q, self.h + 1.0f32 / 3.0f32),
+            g: hue_channel(p, q, self.h),
+            b: hue_channel(p, q, self.h - 1.0f32 / 3.0f32),
+            a: self.a,
+        }
+    }
+}
+
+impl Oklab {
+    pub fn to_rgba(self) -> Rgba {
+        let l = f64(self.l)
+        let a = f64(self.a)
+        let b = f64(self.b)
+        let l_c = l + 0.3963377774 * a + 0.2158037573 * b
+        let m_c = l - 0.1055613458 * a - 0.0638541728 * b
+        let s_c = l - 0.0894841775 * a - 1.2914855480 * b
+        let l3 = l_c * l_c * l_c
+        let m3 = m_c * m_c * m_c
+        let s3 = s_c * s_c * s_c
+        let r = f32.nearest(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3)
+        let g = f32.nearest(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3)
+        let bl = f32.nearest(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3)
+        return Rgba {
+            r: linear_to_srgb(r),
+            g: linear_to_srgb(g),
+            b: linear_to_srgb(bl),
+            a: self.alpha,
+        }
+    }
+}
+
+pub fn rgb(hex: u32) -> Rgba {
+    return Rgba.from_rgb(hex)
+}
+
+pub fn rgba(hex: u32) -> Rgba {
+    return Rgba.from_rgba(hex)
+}
+
+pub fn hsla(h: f32, s: f32, l: f32, a: f32) -> Hsla {
+    return Hsla { h, s, l, a }
+}
+
+@test
+fn test_color_conversions() {
+    let c = rgb(0x3b82f6u32)
+    let h = c.to_hsla()
+    let back = h.to_rgba()
+    assert((c.r - back.r).abs() < 1e-4f32)
+    assert((c.g - back.g).abs() < 1e-4f32)
+    assert((c.b - back.b).abs() < 1e-4f32)
+    let ok_back = c.to_oklab().to_rgba()
+    assert((c.r - ok_back.r).abs() < 1e-3f32)
+    assert((c.g - ok_back.g).abs() < 1e-3f32)
+    assert((c.b - ok_back.b).abs() < 1e-3f32)
+}

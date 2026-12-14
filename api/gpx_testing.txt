@@ -1,0 +1,77 @@
+# Public API snapshot for gpx_testing
+
+## gpx_testing.calx
+pub enum TextMatch
+pub fn matches(self, candidate: String) -> bool
+pub enum LocatorQuery
+pub struct Locator
+pub fn first(self) -> Locator
+pub fn nth(self, index: usize) -> Locator
+pub fn resolve(self, nodes: List<AccessibilityNode>) -> List<AccessibilityNode>
+pub struct Loc
+pub fn role(r: AccessibilityRole) -> Locator
+pub fn role_named(r: AccessibilityRole, name: String) -> Locator
+pub fn role_matching(r: AccessibilityRole, regex: String) -> Locator
+pub fn button(name: String) -> Locator
+pub fn checkbox(name: String) -> Locator
+pub fn switch(name: String) -> Locator
+pub fn tab(name: String) -> Locator
+pub fn dialog(name: String) -> Locator
+pub fn text_area(name: String) -> Locator
+pub fn text_input(name: String) -> Locator
+pub fn menu_item(name: String) -> Locator
+pub fn list_item(name: String) -> Locator
+pub fn label(s: String) -> Locator
+pub fn text(s: String) -> Locator
+pub fn test_id(id: String) -> Locator
+pub struct UiSession
+pub fn open_headless(width: f32 = 800.0f32, height: f32 = 600.0f32, title: String = "Test") -> UiSession
+pub fn open(width: f64 = 800.0, height: f64 = 600.0, title: String = "Test") -> UiSession
+pub fn mount<V: View>(view: own V, width: f64 = 800.0, height: f64 = 600.0, title: String = "App", dark: bool = true) -> MountedSession<V>
+pub fn mount_typed<M, V: TypedView<M>>(view: own V, width: f64 = 800.0, height: f64 = 600.0, title: String = "App", dark: bool = true) -> MountedSession<TypedViewAdapter<M, V>>
+pub fn mount_with_cx<V: View>(view: own V, cx: own ViewCx, width: f64 = 800.0, height: f64 = 600.0, title: String = "App") -> MountedSession<V>
+pub fn render(mut self, root: Element)
+pub fn bind_key(mut self, spec: String, action: String, context: String = "") ! String
+pub fn by_role(role: AccessibilityRole, name: String? = none) -> Locator
+pub fn by_role_match(role: AccessibilityRole, matcher: own TextMatch) -> Locator
+pub fn by_label(label: String) -> Locator
+pub fn by_text(text: String) -> Locator
+pub fn by_test_id(tid: String) -> Locator
+pub fn matches(self, loc: Locator) -> List<AccessibilityNode>
+pub fn single(self, loc: Locator) -> AccessibilityNode ! String
+pub fn click(mut self, loc: Locator) -> List<UiCommand> ! String
+pub fn activate_ax(mut self, loc: Locator) -> List<UiCommand> ! String
+pub fn type_text(mut self, text: String) -> List<UiCommand>
+pub fn click_button(mut self, name: String) -> List<UiCommand> ! String
+pub fn click_test_id(mut self, id: String) -> List<UiCommand> ! String
+pub fn press(mut self, keystrokes: String) -> List<UiCommand> ! String
+pub fn expect_visible(self, loc: Locator) ! String
+pub fn expect_button(self, name: String) ! String
+pub fn expect_hidden(self, loc: Locator) ! String
+pub fn expect_count(self, loc: Locator, expected: usize) ! String
+pub fn expect_checked(self, loc: Locator, expected: bool = true) ! String
+pub fn expect_disabled(self, loc: Locator, expected: bool = true) ! String
+pub fn expect_value(self, loc: Locator, expected: String) ! String
+pub fn dump_tree(self) -> String
+pub struct MountedSession<V: View>
+pub fn redraw(mut self)
+pub fn redraw_if_dirty(mut self) -> bool
+pub fn bind_key(mut self, spec: String, action: String, context: String = "") ! String
+pub fn dispatch(mut self, cmds: List<UiCommand>)
+pub fn click(mut self, loc: Locator) ! String
+pub fn click_button(mut self, name: String) ! String
+pub fn click_test_id(mut self, id: String) ! String
+pub fn press(mut self, keystrokes: String) ! String
+pub fn type_text(mut self, text: String)
+pub fn fill(mut self, loc: Locator, text: String) ! String
+pub fn activate_ax(mut self, loc: Locator) ! String
+pub fn expect_visible(self, loc: Locator) ! String
+pub fn expect_button(self, name: String) ! String
+pub fn expect_hidden(self, loc: Locator) ! String
+pub fn expect_count(self, loc: Locator, expected: usize) ! String
+pub fn expect_checked(self, loc: Locator, expected: bool = true) ! String
+pub fn expect_disabled(self, loc: Locator, expected: bool = true) ! String
+pub fn expect_value(self, loc: Locator, expected: String) ! String
+pub fn capture_png(self) -> List<u8>
+pub fn primitive_count(self) -> usize
+pub fn tracked_read_count(self) -> usize

@@ -1,0 +1,56 @@
+/// Canvas example (ports examples/Canvas): custom PathBuilder shapes, stroked Sparkline, gradients, and PNG readback.
+import gpx.color.{rgb}
+import gpx.element.{CanvasDrawOp, Element}
+import gpx.geometry.{Point}
+import gpx.path_builder.{LineCap, LineJoin, PathBuilder, StrokeOptions}
+import gpx.style.{Background, ColorSpace, LinearColorStop}
+import gpx.ui.{div}
+import gpx_platform_headless.{TestAppContext}
+
+pub fn build_canvas_scene() -> Element {
+    var pb = PathBuilder.new(Point.new(20.0f32, 160.0f32))
+    pb.line_to(Point.new(120.0f32, 30.0f32))
+    pb.line_to(Point.new(220.0f32, 160.0f32))
+    pb.close()
+    let tri = pb.build()
+    let grad = Background.linear_gradient(
+        90.0f32,
+        LinearColorStop { color: rgb(0x3b82f6u32), percentage: 0.0f32 },
+        LinearColorStop { color: rgb(0xec4899u32), percentage: 1.0f32 },
+    ).with_color_space(ColorSpace.Oklab)
+
+    let spark_pts: List<Point> = [
+        Point.new(30.0f32, 220.0f32),
+        Point.new(80.0f32, 190.0f32),
+        Point.new(130.0f32, 210.0f32),
+        Point.new(180.0f32, 175.0f32),
+        Point.new(240.0f32, 185.0f32),
+    ]
+    let spark = PathBuilder.stroke(spark_pts, StrokeOptions { width: 4.0f32, cap: LineCap.Round, join: LineJoin.Round })
+
+    let ops: List<CanvasDrawOp> = [
+        CanvasDrawOp { path: tri, background: grad },
+        CanvasDrawOp { path: spark, background: Background.solid(rgb(0x22c55eu32)) },
+    ]
+    return div().id("canvas-root").size_full().bg(rgb(0x0f172au32)).child(Element.canvas(ops).size_full())
+}
+
+fn main() {
+    var cx = TestAppContext.new(280.0f32, 260.0f32)
+    _ = cx.open_window("Canvas")
+    cx.draw(build_canvas_scene())
+    let fb = cx.capture_frame()
+    let png = fb.encode_png()
+    println("Canvas example verified: paths={cx.app.windows[0].scene.paths.len()}, png_bytes={png.len()}")
+}
+
+@test
+fn test_canvas_example() {
+    var cx = TestAppContext.new(280.0f32, 260.0f32)
+    _ = cx.open_window("Canvas")
+    cx.draw(build_canvas_scene())
+    assert(cx.app.windows[0].scene.paths.len() == 2)
+    let fb = cx.capture_frame()
+    let inside = fb.get_pixel(120, 110)
+    assert(inside[0] > 50u8 or inside[2] > 100u8)
+}

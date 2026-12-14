@@ -1,0 +1,955 @@
+/// WebAssembly / browser backend: DOM KeyboardEvent mapping, UTF-8-safe ARIA JSON mirror, real `WebAppSession<V>` framebuffer runtime, and handle-based zero-leak `@export_c` `gpx_calx_web_*` ABI exports matching `js/browser.js`.
+import std.text.utf8
+import gpx.accessibility.{AccessibilityAction, AccessibilityRole, AccessibilityTree}
+import gpx.app.{App}
+import gpx.bitmap_font.{rasterize_bitmap_glyph}
+import gpx.element.{Element, UiCommand}
+import gpx.geometry.{Bounds, IntBounds, Point}
+import gpx.input.{KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollWheelEvent}
+import gpx.keymap.{Keystroke, Modifiers}
+import gpx.platform.{WindowOptions}
+import gpx.software_raster.{SoftwarePixels}
+import gpx.text_style.{Font, TextRun}
+import gpx.text_system.{FontId, FontMetrics, GlyphId, GlyphRasterParams, ShapedLine, TextSystem, shape_line_simple}
+import gpx.view.{View, ViewCx}
+
+pub struct WebTextSystem {
+    pub metrics: FontMetrics = FontMetrics()
+}
+
+impl TextSystem for WebTextSystem {
+    fn resolve_font(mut self, font: Font) -> FontId {
+        _ = font
+        return FontId { id: 1 }
+    }
+
+    fn font_metrics(self, font_id: FontId) -> FontMetrics {
+        _ = font_id
+        return self.metrics
+    }
+
+    fn glyph_for_char(self, font_id: FontId, ch: u32) -> GlyphId? {
+        _ = font_id
+        return some(GlyphId { id: ch })
+    }
+
+    fn advance(self, font_id: FontId, glyph: GlyphId, font_size: f32) -> f32 {
+        _ = font_id; _ = glyph
+        return font_size * 0.6f32
+    }
+
+    fn shape_line(mut self, text: String, font_size: f32, runs: List<TextRun>) -> ShapedLine {
+        _ = runs
+        return shape_line_simple(text, font_size, FontId { id: 1 }, self.metrics)
+    }
+
+    fn raster_bounds(self, params: GlyphRasterParams) -> IntBounds {
+        let w = i32.saturate((params.font_size * 0.6f32 * params.scale_factor).ceil())
+        let h = i32.saturate((params.font_size * params.scale_factor).ceil())
+        return IntBounds.new(0, -i32.saturate((params.font_size * 0.8f32 * params.scale_factor).ceil()), if w > 0 { w } else { 1 }, if h > 0 { h } else { 1 })
+    }
+
+    fn rasterize_glyph(self, params: GlyphRasterParams, bounds: IntBounds) -> List<u8> {
+        let mask = rasterize_bitmap_glyph(params.glyph.id, bounds.width, bounds.height)
+        if params.is_emoji {
+            var rgba = List<u8>()
+            rgba.reserve(mask.len() * 4usize)
+            for a in mask {
+                rgba.push(255u8)
+                rgba.push(204u8)
+                rgba.push(64u8)
+                rgba.push(a)
+            }
+            return rgba
+        }
+        return mask
+    }
+}
+
+/// Maps DOM `KeyboardEvent.key` values to GPUI keystroke names.
+pub fn key_name_from_dom_key(dom_key: String) -> String {
+    if dom_key == "Enter" { return String("enter") }
+    if dom_key == "Tab" { return String("tab") }
+    if dom_key == " " { return String("space") }
+    if dom_key == "Backspace" { return String("backspace") }
+    if dom_key == "Escape" { return String("escape") }
+    if dom_key == "Delete" { return String("delete") }
+    if dom_key == "Home" { return String("home") }
+    if dom_key == "End" { return String("end") }
+    if dom_key == "PageUp" { return String("pageup") }
+    if dom_key == "PageDown" { return String("pagedown") }
+    if dom_key == "ArrowLeft" { return String("left") }
+    if dom_key == "ArrowRight" { return String("right") }
+    if dom_key == "ArrowUp" { return String("up") }
+    if dom_key == "ArrowDown" { return String("down") }
+    return dom_key.to_lower_root()
+}
+
+pub fn keystroke_from_dom(dom_key: String, ctrl: bool, alt: bool, shift: bool, meta: bool) -> Keystroke {
+    let key = key_name_from_dom_key(dom_key)
+    let mods = Modifiers { control: ctrl, alt, shift, platform: meta, function: false }
+    var rune_count: usize = 0usize
+    for _r in dom_key.runes() {
+        rune_count += 1usize
+        if rune_count > 1usize {
+            break
+        }
+    }
+    let kc: String? = if rune_count == 1usize { some(dom_key.copy()) } else { none }
+    return Keystroke { modifiers: mods, key, key_char: kc }
+}
+
+pub fn modifiers_from_dom_bits(bits: i32) -> Modifiers {
+    return Modifiers {
+        control: (bits & 1) != 0,
+        alt: (bits & 2) != 0,
+        shift: (bits & 4) != 0,
+        platform: (bits & 8) != 0,
+        function: false,
+    }
+}
+
+pub fn mouse_button_from_dom(button: i32) -> MouseButton {
+    return match button {
+        1 => MouseButton.Middle,
+        2 => MouseButton.Right,
+        _ => MouseButton.Left,
+    }
+}
+
+pub fn aria_role_name(role: AccessibilityRole) -> String {
+    return match role {
+        AccessibilityRole.Button => String("button"),
+        AccessibilityRole.Checkbox => String("checkbox"),
+        AccessibilityRole.Switch => String("switch"),
+        AccessibilityRole.Radio => String("radio"),
+        AccessibilityRole.RadioGroup => String("radiogroup"),
+        AccessibilityRole.TextInput => String("textbox"),
+        AccessibilityRole.TextArea => String("textbox"),
+        AccessibilityRole.Heading => String("heading"),
+        AccessibilityRole.Link => String("link"),
+        AccessibilityRole.List => String("list"),
+        AccessibilityRole.ListItem => String("listitem"),
+        AccessibilityRole.Tree => String("tree"),
+        AccessibilityRole.TreeItem => String("treeitem"),
+        AccessibilityRole.Table => String("grid"),
+        AccessibilityRole.Row => String("row"),
+        AccessibilityRole.Cell => String("gridcell"),
+        AccessibilityRole.TabList => String("tablist"),
+        AccessibilityRole.Tab => String("tab"),
+        AccessibilityRole.TabPanel => String("tabpanel"),
+        AccessibilityRole.Menu => String("menu"),
+        AccessibilityRole.MenuItem => String("menuitem"),
+        AccessibilityRole.Dialog => String("dialog"),
+        AccessibilityRole.AlertDialog => String("alertdialog"),
+        AccessibilityRole.Slider => String("slider"),
+        AccessibilityRole.ProgressBar => String("progressbar"),
+        AccessibilityRole.ComboBox => String("combobox"),
+        _ => String("generic"),
+    }
+}
+
+fn json_escape(s: String) -> String {
+    var out = String()
+    for r in s.runes() {
+        let cp = u32(r)
+        if cp == 34u32 {
+            out.push_str("\\\"")
+        } else if cp == 92u32 {
+            out.push_str("\\\\")
+        } else if cp == 10u32 {
+            out.push_str("\\n")
+        } else if cp == 13u32 {
+            out.push_str("\\r")
+        } else if cp == 9u32 {
+            out.push_str("\\t")
+        } else if cp < 32u32 {
+            out.push_str(" ")
+        } else {
+            out.push_str("{r}")
+        }
+    }
+    return out
+}
+
+/// Serializes an `AccessibilityTree` into the JSON format expected by `js/browser.js`'s `mirrorTree(json)`.
+pub fn export_aria_tree_json(ax: AccessibilityTree) -> String {
+    var out = String("[")
+    for idx in 0usize..ax.nodes.len() {
+        if idx > 0usize {
+            out.push_str(",")
+        }
+        let n = ax.nodes[idx].copy()
+        let focused = ax.focused_index >= 0 and usize.wrap(ax.focused_index) == idx
+        let role_s = aria_role_name(n.role)
+        let id_esc = json_escape(n.id)
+        let lbl_esc = json_escape(n.label)
+        let focused_s = if focused { String("true") } else { String("false") }
+        out.push_str("\{\"index\":{idx},\"id\":\"{id_esc}\",\"parent\":{n.parent_index},\"role\":\"{role_s}\",\"label\":\"{lbl_esc}\",\"x\":{i32.round(n.bounds.left())},\"y\":{i32.round(n.bounds.top())},\"w\":{i32.round(n.bounds.width())},\"h\":{i32.round(n.bounds.height())},\"focused\":{focused_s},\"aria\":\{")
+        var aria_n: usize = 0usize
+        if n.disabled {
+            out.push_str("\"disabled\":\"true\"")
+            aria_n += 1usize
+        }
+        if let chk = n.checked {
+            if aria_n > 0usize { out.push_str(",") }
+            let cs = if chk { String("true") } else { String("false") }
+            out.push_str("\"checked\":\"{cs}\"")
+            aria_n += 1usize
+        }
+        if let sel = n.selected {
+            if aria_n > 0usize { out.push_str(",") }
+            let ss = if sel { String("true") } else { String("false") }
+            out.push_str("\"selected\":\"{ss}\"")
+            aria_n += 1usize
+        }
+        if let exp = n.expanded {
+            if aria_n > 0usize { out.push_str(",") }
+            let es = if exp { String("true") } else { String("false") }
+            out.push_str("\"expanded\":\"{es}\"")
+            aria_n += 1usize
+        }
+        if n.placeholder.len() > 0 {
+            if aria_n > 0usize { out.push_str(",") }
+            let ph = json_escape(n.placeholder)
+            out.push_str("\"placeholder\":\"{ph}\"")
+        }
+        out.push_str("\}\}")
+    }
+    out.push_str("]")
+    return out
+}
+
+/// WebAssembly host viewport and event bridge state matching `js/browser.js` (`gpx_calx_web_*`).
+pub struct WebHostState {
+    pub width: f32 = 800.0f32
+    pub height: f32 = 600.0f32
+    pub scale: f32 = 1.0f32
+    pub active: bool = true
+    pub frames: u64 = 0u64
+    pub pointer_events: u64 = 0u64
+    pub key_events: u64 = 0u64
+}
+
+impl WebHostState {
+    pub fn on_resize(mut self, w: f32, h: f32, scale: f32, active: i32) {
+        self.width = w
+        self.height = h
+        self.scale = if scale > 0.0f32 { scale } else { 1.0f32 }
+        self.active = active != 0
+    }
+
+    pub fn on_frame(mut self) {
+        self.frames += 1u64
+    }
+
+    pub fn on_pointer(mut self, kind: i32, x: f32, y: f32, button: i32, buttons: i32, mods: i32, clicks: i32) -> i32 {
+        _ = kind; _ = x; _ = y; _ = button; _ = buttons; _ = mods; _ = clicks
+        self.pointer_events += 1u64
+        return 1
+    }
+
+    pub fn on_wheel(mut self, x: f32, y: f32, dx: f32, dy: f32, mode: i32, mods: i32) -> i32 {
+        _ = x; _ = y; _ = dx; _ = dy; _ = mode; _ = mods
+        self.pointer_events += 1u64
+        return 1
+    }
+}
+
+/// Real WebAssembly/browser view host driving `gpx.window.Window`, `SoftwarePixels` canvas presentation, DOM events, and ARIA tree JSON export.
+pub struct WebAppSession<V: View> {
+    pub view: V
+    pub cx: ViewCx
+    pub app: App
+    pub text_system: WebTextSystem
+    pub host: WebHostState
+    pub last_frame: SoftwarePixels
+    pub last_aria_json: String
+    pub scratch: List<u8>
+}
+
+impl<V: View> WebAppSession<V> {
+    pub fn mount(view: own V, width: f32 = 800.0f32, height: f32 = 600.0f32, scale: f32 = 1.0f32, title: String = "GPUI.Calx Web", dark: bool = true) -> WebAppSession<V> {
+        var app = App.new()
+        var opts = WindowOptions.default_options(title)
+        opts.bounds = some(Bounds.new(0.0f32, 0.0f32, width, height))
+        opts.scale_factor = if scale > 0.0f32 { scale } else { 1.0f32 }
+        _ = app.open_window(opts)
+        var sess = WebAppSession<V> {
+            view,
+            cx: ViewCx.new(dark),
+            app,
+            text_system: WebTextSystem(),
+            host: WebHostState { width, height, scale: opts.scale_factor },
+            last_frame: SoftwarePixels.new(1, 1, ViewCx.new(dark).theme.background),
+            last_aria_json: String("[]"),
+            scratch: List<u8>(),
+        }
+        sess.app.windows[0].resize(width, height, opts.scale_factor)
+        _ = sess.render_frame()
+        return sess
+    }
+
+    pub fn render_frame(mut self) -> SoftwarePixels {
+        self.cx.states.begin_tracking()
+        let root = self.view.render(mut self.cx)
+        self.cx.last_tracked_reads = self.cx.states.end_tracking()
+        for kb in self.cx.take_pending_key_bindings() {
+            match self.app.bind_key(kb.spec, kb.action, kb.context) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+        for ps in self.cx.take_pending_surfaces() {
+            self.app.windows[0].register_surface_pixels(ps.surface_id, ps.width, ps.height, ps.pixels)
+        }
+        self.cx.clear_dirty_after_render()
+        self.app.windows[0].clear_color = self.cx.theme.background
+        self.app.windows[0].draw(root, mut self.text_system)
+        self.last_frame = self.app.windows[0].capture_software_frame()
+        self.last_aria_json = export_aria_tree_json(self.app.windows[0].ax_tree)
+        self.host.on_frame()
+        return self.last_frame.copy()
+    }
+
+    pub fn handle_resize(mut self, w: f32, h: f32, scale: f32, active: bool) {
+        self.host.on_resize(w, h, scale, if active { 1 } else { 0 })
+        self.app.windows[0].resize(w, h, self.host.scale)
+        self.app.windows[0].active = active
+        _ = self.render_frame()
+    }
+
+    fn apply_commands(mut self, cmds: List<UiCommand>) -> bool {
+        let had_cmds = cmds.len() > 0
+        for cmd in cmds {
+            self.view.update(cmd, mut self.cx)
+        }
+        let needs_redraw = self.cx.has_dirty_tracked_reads() or self.app.windows[0].dirty
+        if needs_redraw {
+            _ = self.render_frame()
+        }
+        return had_cmds or needs_redraw
+    }
+
+    /// Dispatches a DOM pointer event (`1=down, 2=up, 3=move`) through `Window.dispatch_input`.
+    pub fn handle_pointer(mut self, kind: i32, x: f32, y: f32, button: i32, buttons: i32, mod_bits: i32, clicks: i32) -> bool {
+        _ = self.host.on_pointer(kind, x, y, button, buttons, mod_bits, clicks)
+        let mods = modifiers_from_dom_bits(mod_bits)
+        let btn = mouse_button_from_dom(button)
+        let pos = Point.new(x, y)
+        var cmds = List<UiCommand>()
+        if kind == 1 {
+            cmds = self.app.windows[0].dispatch_input(PlatformInput.MouseDown(MouseDownEvent {
+                button: btn,
+                position: pos,
+                modifiers: mods,
+                click_count: if clicks > 0 { clicks } else { 1 },
+            }), self.app.keymap)
+        } else if kind == 2 {
+            cmds = self.app.windows[0].dispatch_input(PlatformInput.MouseUp(MouseUpEvent {
+                button: btn,
+                position: pos,
+                modifiers: mods,
+                click_count: if clicks > 0 { clicks } else { 1 },
+            }), self.app.keymap)
+        } else if kind == 3 {
+            cmds = self.app.windows[0].dispatch_input(PlatformInput.MouseMove(MouseMoveEvent {
+                position: pos,
+                pressed_button: if buttons != 0 { some(btn) } else { none },
+                modifiers: mods,
+            }), self.app.keymap)
+        }
+        return self.apply_commands(cmds)
+    }
+
+    pub fn handle_wheel(mut self, x: f32, y: f32, dx: f32, dy: f32, mod_bits: i32) -> bool {
+        _ = self.host.on_wheel(x, y, dx, dy, 0, mod_bits)
+        let cmds = self.app.windows[0].dispatch_input(PlatformInput.ScrollWheel(ScrollWheelEvent {
+            position: Point.new(x, y),
+            delta: Point.new(-dx, -dy),
+            modifiers: modifiers_from_dom_bits(mod_bits),
+        }), self.app.keymap)
+        return self.apply_commands(cmds)
+    }
+
+    pub fn handle_key(mut self, dom_key: String, mod_bits: i32, down: bool) -> bool {
+        self.host.key_events += 1u64
+        let mods = modifiers_from_dom_bits(mod_bits)
+        let ks = keystroke_from_dom(dom_key, mods.control, mods.alt, mods.shift, mods.platform)
+        let ev = if down {
+            PlatformInput.KeyDown(KeyDownEvent { keystroke: ks, is_held: false })
+        } else {
+            PlatformInput.KeyUp(KeyUpEvent { keystroke: ks })
+        }
+        let cmds = self.app.windows[0].dispatch_input(ev, self.app.keymap)
+        return self.apply_commands(cmds)
+    }
+
+    pub fn handle_ime(mut self, phase: i32, text: String) -> bool {
+        let focused_target = self.app.windows[0].focused_element_id.copy() ?? String()
+        var cmds = List<UiCommand>()
+        if phase == 1 {
+            cmds.push(UiCommand { kind: String("ime_mark"), target_id: focused_target, action_name: String("ime_mark"), payload: text.copy() })
+        } else if phase == 2 {
+            cmds.push(UiCommand { kind: String("key_down"), target_id: focused_target, action_name: String("ime_insert"), payload: text.copy() })
+        } else {
+            cmds.push(UiCommand { kind: String("ime_unmark"), target_id: focused_target, action_name: String("ime_unmark"), payload: String() })
+        }
+        return self.apply_commands(cmds)
+    }
+
+    pub fn handle_ax_action(mut self, node_id: String, action_id: i32) -> bool {
+        let act = AccessibilityAction.try_from(action_id) ?? AccessibilityAction.Press
+        let cmds = self.app.windows[0].dispatch_ax_action(node_id, act)
+        return self.apply_commands(cmds)
+    }
+
+    pub fn handle_ax_action_by_index(mut self, node_idx: i32, action_id: i32) -> bool {
+        if node_idx < 0 { return false }
+        let idx = usize.wrap(node_idx)
+        if idx >= self.app.windows[0].ax_tree.nodes.len() { return false }
+        let nid = self.app.windows[0].ax_tree.nodes[idx].id.copy()
+        return self.handle_ax_action(nid, action_id)
+    }
+
+    pub fn aria_tree_json(self) -> String {
+        return self.last_aria_json.copy()
+    }
+}
+
+unsafe fn read_utf8_ptr(ptr: *const u8, len: i32) -> String {
+    if len <= 0 { return String() }
+    unsafe {
+        if ptr.is_null() { return String() }
+        var bytes = List<u8>()
+        let n = usize.wrap(len)
+        bytes.reserve(n)
+        for i in 0usize..n {
+            bytes.push(ptr.add(i).read())
+        }
+        return utf8.decode_lossy_unicode(bytes, 0usize, bytes.len())
+    }
+}
+
+pub struct WebMutPtr {
+    ptr: *u8
+}
+
+pub struct WebConstPtr {
+    ptr: *const u8
+}
+
+pub struct WebImeState {
+    pub state: i32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Type-erased web session interface allowing ANY `View` type to mount into the `gpx_calx_web_*` WASM ABI.
+pub interface WebSessionOps {
+    fn web_alloc_scratch(self, len: i32) -> WebMutPtr
+    fn web_render_frame(self) -> i32
+    fn web_resize(self, w: f32, h: f32, scale: f32, active: bool)
+    fn web_pointer(self, kind: i32, x: f32, y: f32, button: i32, buttons: i32, mods: i32, clicks: i32) -> bool
+    fn web_wheel(self, x: f32, y: f32, dx: f32, dy: f32, mods: i32) -> bool
+    fn web_key(self, dom_key: String, mods: i32, down: bool) -> bool
+    fn web_ime(self, phase: i32, text: String) -> bool
+    fn web_ax_action(self, node_idx: i32, action: i32) -> bool
+    fn web_fb_ptr(self) -> WebConstPtr
+    fn web_fb_width(self) -> i32
+    fn web_fb_height(self) -> i32
+    fn web_aria_json_ptr(self) -> WebConstPtr
+    fn web_aria_json_len(self) -> i32
+    fn web_ime_state(self) -> WebImeState
+    fn web_cursor(self) -> i32
+    fn web_destroy(self)
+}
+
+struct WebSessionSlot<V: View> {
+    ptr: *u8
+    _phantom: *V
+}
+
+impl<V: View> WebSessionOps for WebSessionSlot<V> {
+    fn web_alloc_scratch(self, len: i32) -> WebMutPtr {
+        unsafe {
+            var b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let n = if len > 0 { usize.wrap(len) } else { 1usize }
+            b.value.scratch.clear()
+            b.value.scratch.reserve(n)
+            for _i in 0usize..n { b.value.scratch.push(0u8) }
+            let out_ptr = b.value.scratch.as_mut_ptr()
+            let _kept = b.into_ptr()
+            return WebMutPtr { ptr: out_ptr }
+        }
+    }
+
+    fn web_render_frame(self) -> i32 {
+        unsafe {
+            var b = self.ptr.cast<WebAppSession<V>>().to_box()
+            _ = b.value.render_frame()
+            let frames = i32.wrap(b.value.host.frames)
+            let _kept = b.into_ptr()
+            return frames
+        }
+    }
+
+    fn web_resize(self, w: f32, h: f32, scale: f32, active: bool) {
+        unsafe {
+            var b = self.ptr.cast<WebAppSession<V>>().to_box()
+            b.value.handle_resize(w, h, scale, active)
+            let _kept = b.into_ptr()
+        }
+    }
+
+    fn web_pointer(self, kind: i32, x: f32, y: f32, button: i32, buttons: i32, mods: i32, clicks: i32) -> bool {
+        unsafe {
+            var b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let res = b.value.handle_pointer(kind, x, y, button, buttons, mods, clicks)
+            let _kept = b.into_ptr()
+            return res
+        }
+    }
+
+    fn web_wheel(self, x: f32, y: f32, dx: f32, dy: f32, mods: i32) -> bool {
+        unsafe {
+            var b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let res = b.value.handle_wheel(x, y, dx, dy, mods)
+            let _kept = b.into_ptr()
+            return res
+        }
+    }
+
+    fn web_key(self, dom_key: String, mods: i32, down: bool) -> bool {
+        unsafe {
+            var b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let res = b.value.handle_key(dom_key, mods, down)
+            let _kept = b.into_ptr()
+            return res
+        }
+    }
+
+    fn web_ime(self, phase: i32, text: String) -> bool {
+        unsafe {
+            var b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let res = b.value.handle_ime(phase, text)
+            let _kept = b.into_ptr()
+            return res
+        }
+    }
+
+    fn web_ax_action(self, node_idx: i32, action: i32) -> bool {
+        unsafe {
+            var b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let res = b.value.handle_ax_action_by_index(node_idx, action)
+            let _kept = b.into_ptr()
+            return res
+        }
+    }
+
+    fn web_fb_ptr(self) -> WebConstPtr {
+        unsafe {
+            let b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let p = b.value.last_frame.pixels.as_ptr()
+            let _kept = b.into_ptr()
+            return WebConstPtr { ptr: p }
+        }
+    }
+
+    fn web_fb_width(self) -> i32 {
+        unsafe {
+            let b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let w = b.value.last_frame.width
+            let _kept = b.into_ptr()
+            return w
+        }
+    }
+
+    fn web_fb_height(self) -> i32 {
+        unsafe {
+            let b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let h = b.value.last_frame.height
+            let _kept = b.into_ptr()
+            return h
+        }
+    }
+
+    fn web_aria_json_ptr(self) -> WebConstPtr {
+        unsafe {
+            let b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let p = b.value.last_aria_json.as_ptr()
+            let _kept = b.into_ptr()
+            return WebConstPtr { ptr: p }
+        }
+    }
+
+    fn web_aria_json_len(self) -> i32 {
+        unsafe {
+            let b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let n = i32.wrap(b.value.last_aria_json.len())
+            let _kept = b.into_ptr()
+            return n
+        }
+    }
+
+    fn web_ime_state(self) -> WebImeState {
+        unsafe {
+            let b = self.ptr.cast<WebAppSession<V>>().to_box()
+            var res = WebImeState { state: 0, x: 0.0f32, y: 0.0f32, w: 2.0f32, h: 16.0f32 }
+            if let fid = b.value.app.windows[0].focused_element_id {
+                if let fnode = b.value.app.windows[0].ax_tree.find_by_id(fid) {
+                    if fnode.role == AccessibilityRole.TextInput or fnode.role == AccessibilityRole.TextArea {
+                        let pad_x = if fnode.bounds.width() > 24.0f32 { 8.0f32 } else { 2.0f32 }
+                        let cx = if fnode.caret_x_offset >= 0.0f32 {
+                            fnode.bounds.left() + pad_x + fnode.caret_x_offset
+                        } else {
+                            fnode.bounds.left() + pad_x
+                        }
+                        let pad_y = if fnode.bounds.height() > 16.0f32 { 4.0f32 } else { 1.0f32 }
+                        let caret_h = if fnode.bounds.height() > pad_y * 2.0f32 {
+                            fnode.bounds.height() - pad_y * 2.0f32
+                        } else {
+                            fnode.bounds.height().max(12.0f32)
+                        }
+                        res = WebImeState {
+                            state: if fnode.secure { 2 } else { 1 },
+                            x: cx,
+                            y: fnode.bounds.top() + pad_y + fnode.caret_y_offset,
+                            w: 2.0f32,
+                            h: caret_h,
+                        }
+                    }
+                }
+            }
+            let _kept = b.into_ptr()
+            return res
+        }
+    }
+
+    fn web_cursor(self) -> i32 {
+        unsafe {
+            let b = self.ptr.cast<WebAppSession<V>>().to_box()
+            let c = i32(b.value.app.windows[0].hovered_cursor)
+            let _kept = b.into_ptr()
+            return c
+        }
+    }
+
+    fn web_destroy(self) {
+        unsafe {
+            if not self.ptr.is_null() {
+                let _owned = self.ptr.cast<WebAppSession<V>>().to_box()
+            }
+        }
+    }
+}
+
+struct WebMountedSession {
+    inner: dyn WebSessionOps
+}
+
+/// Mounts ANY `View` into an opaque `gpx_calx_web_*` WASM handle compatible with `js/browser.js`.
+/// Free with `gpx_calx_web_destroy(handle)`.
+pub fn mount_web_view_handle<V: View>(
+    view: own V,
+    width: f32 = 800.0f32,
+    height: f32 = 600.0f32,
+    scale: f32 = 1.0f32,
+    title: String = "GPUI.Calx Web",
+) -> WebMutPtr {
+    unsafe {
+        let sess = WebAppSession.mount(view, width, height, scale, title)
+        let raw = Box(sess).into_ptr().cast<u8>()
+        let slot = WebSessionSlot<V> { ptr: raw, _phantom: raw.cast<V>() }
+        let mounted = WebMountedSession { inner: slot }
+        return WebMutPtr { ptr: Box(mounted).into_ptr().cast<u8>() }
+    }
+}
+
+/// Starts the default built-in `WebCounterView` web demo and returns its opaque handle to `js/browser.js`.
+@export_c
+pub fn gpx_calx_web_start() -> *u8 {
+    unsafe { return mount_web_view_handle(WebCounterView(), 800.0f32, 600.0f32, 1.0f32, "GPUI.Calx Web").ptr }
+}
+
+/// Releases any `WebMountedSession` handle and all linear-memory scratch buffers (zero leaks).
+@export_c
+pub fn gpx_calx_web_destroy(handle: *u8) {
+    unsafe {
+        if not handle.is_null() {
+            let owned = handle.cast<WebMountedSession>().to_box()
+            owned.value.inner.web_destroy()
+        }
+    }
+}
+
+/// Resizes the session's reusable linear-memory scratch buffer for `js/browser.js` `writeStr(...)` without leaking.
+@export_c
+pub fn gpx_calx_web_alloc(handle: *u8, len: i32) -> *u8 {
+    unsafe {
+        if handle.is_null() { return handle }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let out_ptr = b.value.inner.web_alloc_scratch(len).ptr
+        let _kept = b.into_ptr()
+        return out_ptr
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_frame(handle: *u8) -> i32 {
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let frames = b.value.inner.web_render_frame()
+        let _kept = b.into_ptr()
+        return frames
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_resize(handle: *u8, w: f32, h: f32, scale: f32, active: i32) -> i32 {
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        b.value.inner.web_resize(w, h, scale, active != 0)
+        let _kept = b.into_ptr()
+        return 1
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_pointer(handle: *u8, kind: i32, x: f32, y: f32, button: i32, buttons: i32, mods: i32, clicks: i32) -> i32 {
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let handled = b.value.inner.web_pointer(kind, x, y, button, buttons, mods, clicks)
+        let _kept = b.into_ptr()
+        return if handled { 1 } else { 0 }
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_wheel(handle: *u8, x: f32, y: f32, dx: f32, dy: f32, mode: i32, mods: i32) -> i32 {
+    _ = mode
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let handled = b.value.inner.web_wheel(x, y, dx, dy, mods)
+        let _kept = b.into_ptr()
+        return if handled { 1 } else { 0 }
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_key(handle: *u8, ptr: *const u8, len: i32, mods: i32, down: i32, repeat: i32) -> i32 {
+    _ = repeat
+    unsafe {
+        if handle.is_null() { return 0 }
+        let dom_key = read_utf8_ptr(ptr, len)
+        let b = handle.cast<WebMountedSession>().to_box()
+        let handled = b.value.inner.web_key(dom_key, mods, down != 0)
+        let _kept = b.into_ptr()
+        return if handled { 1 } else { 0 }
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_ime(handle: *u8, field: i32, phase: i32, ptr: *const u8, len: i32) -> i32 {
+    _ = field
+    unsafe {
+        if handle.is_null() { return 0 }
+        let txt = read_utf8_ptr(ptr, len)
+        let b = handle.cast<WebMountedSession>().to_box()
+        let handled = b.value.inner.web_ime(phase, txt)
+        let _kept = b.into_ptr()
+        return if handled { 1 } else { 0 }
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_ax_action(handle: *u8, node_idx: i32, action: i32) -> i32 {
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let handled = b.value.inner.web_ax_action(node_idx, action)
+        let _kept = b.into_ptr()
+        return if handled { 1 } else { 0 }
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_fb_ptr(handle: *u8) -> *const u8 {
+    unsafe {
+        if handle.is_null() { return handle.cast<u8>() }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let p = b.value.inner.web_fb_ptr().ptr
+        let _kept = b.into_ptr()
+        return p
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_fb_width(handle: *u8) -> i32 {
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let w = b.value.inner.web_fb_width()
+        let _kept = b.into_ptr()
+        return w
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_fb_height(handle: *u8) -> i32 {
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let h = b.value.inner.web_fb_height()
+        let _kept = b.into_ptr()
+        return h
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_aria_json_ptr(handle: *u8) -> *const u8 {
+    unsafe {
+        if handle.is_null() { return handle.cast<u8>() }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let p = b.value.inner.web_aria_json_ptr().ptr
+        let _kept = b.into_ptr()
+        return p
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_aria_json_len(handle: *u8) -> i32 {
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let n = b.value.inner.web_aria_json_len()
+        let _kept = b.into_ptr()
+        return n
+    }
+}
+
+@export_c
+pub fn gpx_calx_web_device_lost(handle: *u8) -> i32 {
+    unsafe { return gpx_calx_web_frame(handle) }
+}
+
+/// Returns `0` when no text input is focused, `1` for text input, `2` for secure input, and writes `[x, y, w, h]` to `out_xywh4`.
+@export_c
+pub fn gpx_calx_web_ime_state(handle: *u8, out_xywh4: *f32) -> i32 {
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let ime = b.value.inner.web_ime_state()
+        if ime.state > 0 and not out_xywh4.is_null() {
+            out_xywh4.write(ime.x)
+            out_xywh4.add(1).write(ime.y)
+            out_xywh4.add(2).write(ime.w)
+            out_xywh4.add(3).write(ime.h)
+        }
+        let _kept = b.into_ptr()
+        return ime.state
+    }
+}
+
+/// Returns the current hovered `CursorStyle` enum code for CSS cursor synchronization.
+@export_c
+pub fn gpx_calx_web_cursor(handle: *u8) -> i32 {
+    unsafe {
+        if handle.is_null() { return 0 }
+        let b = handle.cast<WebMountedSession>().to_box()
+        let c = b.value.inner.web_cursor()
+        let _kept = b.into_ptr()
+        return c
+    }
+}
+
+struct WebCounterView {
+    pub count: i32 = 0
+}
+
+impl View for WebCounterView {
+    fn render(self, cx: mut ViewCx) -> Element {
+        cx.bind_key("up", "web::inc", "WebCounter")
+        let btn = Element.div().id("web-btn").w_px(180.0f32).h_px(40.0f32).bg(cx.theme.accent).cursor_pointer().role(AccessibilityRole.Button).aria_label("✓ Web Clicks: {self.count}").on_click("web::inc").text_child("✓ Web Clicks: {self.count}")
+        return Element.div().id("web-root").size_full().key_context("WebCounter").child(btn)
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if cmd.is_action("web::inc") {
+            self.count += 1
+            cx.notify()
+        }
+    }
+}
+
+struct CustomWebBannerView {
+    pub label: String
+}
+
+impl View for CustomWebBannerView {
+    fn render(self, cx: mut ViewCx) -> Element {
+        _ = cx
+        return Element.div().id("custom-web").size_full().role(AccessibilityRole.Heading).aria_label(self.label.copy()).text_child(self.label.copy())
+    }
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) { _ = cmd; _ = cx }
+}
+
+@test
+fn test_web_dom_keys_aria_and_session() {
+    assert(key_name_from_dom_key("ArrowUp") == "up")
+    assert(key_name_from_dom_key(" ") == "space")
+    let ks = keystroke_from_dom("k", false, false, false, true)
+    assert(ks.key == "k" and ks.modifiers.platform)
+    // Non-ASCII single-rune keys (2-byte / 3-byte UTF-8) must keep key_char!
+    let ks_e = keystroke_from_dom("é", false, false, false, false)
+    assert(ks_e.key_char == some(String("é")))
+    let ks_ja = keystroke_from_dom("あ", false, false, false, false)
+    assert(ks_ja.key_char == some(String("あ")))
+    assert(aria_role_name(AccessibilityRole.Button) == "button")
+    assert(aria_role_name(AccessibilityRole.Dialog) == "dialog")
+
+    // Verify UTF-8 rune-safe JSON escaping (non-ASCII checkmarks, Japanese, emoji, tabs)
+    assert(json_escape("✓ 日本語\t\"ok\"") == "✓ 日本語\\t\\\"ok\\\"")
+
+    // Drive the REAL `@export_c` WASM runtime lifecycle end-to-end (zero leaks!)
+    unsafe {
+        let h = gpx_calx_web_start()
+        assert(gpx_calx_web_resize(h, 320.0f32, 200.0f32, 1.0f32, 1) == 1)
+        assert(gpx_calx_web_fb_width(h) == 320 and gpx_calx_web_fb_height(h) == 200)
+        let json0 = read_utf8_ptr(gpx_calx_web_aria_json_ptr(h), gpx_calx_web_aria_json_len(h))
+        assert(json0.contains("\"role\":\"button\"") and json0.contains("✓ Web Clicks: 0"))
+
+        // Dirty-only MouseMove hover (zero UiCommands) MUST still redraw & return 1!
+        assert(gpx_calx_web_pointer(h, 3, 40.0f32, 20.0f32, 0, 0, 0, 0) == 1)
+        var ime_rect: List<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        assert(gpx_calx_web_ime_state(h, ime_rect.as_mut_ptr()) == 0)
+        let _cur = gpx_calx_web_cursor(h)
+
+        // Click button via @export_c pointer down + up
+        _ = gpx_calx_web_pointer(h, 1, 40.0f32, 20.0f32, 0, 1, 0, 1)
+        assert(gpx_calx_web_pointer(h, 2, 40.0f32, 20.0f32, 0, 0, 0, 1) == 1)
+
+        // Press ArrowUp via @export_c key using the reusable scratch buffer!
+        let kstr = String("ArrowUp")
+        assert(gpx_calx_web_key(h, kstr.as_ptr(), i32.wrap(kstr.len()), 0, 1, 0) == 1)
+        // Trigger AX press by integer node index (matching browser.js node.index)!
+        assert(gpx_calx_web_ax_action(h, 1, 0) == 1 or gpx_calx_web_ax_action(h, 0, 0) == 1)
+        let json1 = read_utf8_ptr(gpx_calx_web_aria_json_ptr(h), gpx_calx_web_aria_json_len(h))
+        assert(json1.contains("✓ Web Clicks: 3"))
+        _ = gpx_calx_web_alloc(h, 32)
+        gpx_calx_web_destroy(h)
+
+        // Verify any arbitrary View can mount into the same type-erased `gpx_calx_web_*` ABI with zero leaks!
+        let custom_h = mount_web_view_handle(CustomWebBannerView { label: String("Custom App View") }, 240.0f32, 80.0f32, 1.0f32, "Custom").ptr
+        assert(gpx_calx_web_frame(custom_h) >= 1)
+        let cjson = read_utf8_ptr(gpx_calx_web_aria_json_ptr(custom_h), gpx_calx_web_aria_json_len(custom_h))
+        assert(cjson.contains("Custom App View"))
+        gpx_calx_web_destroy(custom_h)
+    }
+}

@@ -1,0 +1,738 @@
+/// End-to-end GPUI.Calx behavioral integration suite covering core rendering, real view caching, clip hit-testing,
+/// keyboard text entry, Img/Svg/Surface/StyledText/UniformList painting, Kit, DevTools, Lint, and live macOS Metal/AppKit/CoreText.
+import std.env.{os}
+import std.fs as stdfs
+import gpx.accessibility.{AccessibilityAction, AccessibilityRole}
+import gpx.animation.{Animation, EasingKind, SpringConfig, SpringState}
+import gpx.assets.{ImageSource}
+import gpx.color.{rgb}
+import gpx.element.{Element, UiCommand}
+import gpx.entity.{State}
+import gpx.geometry.{Bounds, Point}
+import gpx.grid.{Length, parse_grid_template}
+import gpx.input.{KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PlatformInput}
+import gpx.keymap.{KeyBinding, KeyContext, KeyMatchResult, Keymap, Keystroke, Modifiers, eval_key_context, parse_keystrokes}
+import gpx.platform.{BackgroundExecutor, ClipboardItem, PowerMode, ThermalState}
+import gpx.scene.{Quad, Scene, compare_scenes}
+import gpx.software_raster.{SoftwarePixels}
+import gpx.style.{Background, ColorSpace, CursorStyle, LinearColorStop, StyleRefinement}
+import gpx.surface.{SurfaceSource}
+import gpx.text_style.{Font, HighlightRange, HighlightStyle, StyledText, UnderlineStyle}
+import gpx.ui.{div, vstack}
+import gpx.view.{View, ViewCx}
+import gpx_components.{VirtualGridState, handle_text_input_command, render_text_input}
+import gpx_components.text_edit_model.{TextEditModel}
+import gpx_desktop.{detect_desktop_config}
+import gpx_devtools.{capture_inspector_snapshot, render_inspector_panel}
+import gpx_kit.{Kit, KitTheme}
+import gpx_lint.{lint_source}
+import gpx_platform_headless.{TestAppContext}
+import gpx_platform_linux.{LinuxDesktopHost, LinuxDisplayServer, atspi_role_id, choose_display_server, key_name_from_xkb_keysym}
+import gpx_platform_mac.{MacDesktopHost, MacTextSystem, MetalContext, describe_cursor_native, native_abi_version}
+import gpx_platform_web.{aria_role_name, key_name_from_dom_key}
+import gpx_platform_windows.{WindowsDesktopHost, dpi_to_scale, key_name_from_win32_vk, uia_control_type_id}
+import gpx_renderer_wgpu.{WgpuBackendChoice, WgpuRenderer}
+import gpx_testing.{Loc, UiSession}
+
+@test
+fn test_real_view_cache_skips_layout_and_replays_scene() {
+    var cx = TestAppContext.new(400.0f32, 300.0f32)
+    _ = cx.open_window("ViewCache")
+    cx.app.windows[0].active = false
+
+    let subtree = vstack([
+        div().height(20.0).bg(rgb(0x334155u32)).text_child("Line 1"),
+        div().height(20.0).bg(rgb(0x475569u32)).text_child("Line 2"),
+        div().height(20.0).bg(rgb(0x64748bu32)).text_child("Line 3"),
+    ]).id("cached-panel").view_cache("panel", 1u64).size_full()
+
+    cx.draw(subtree.copy())
+    let nodes_first = cx.app.windows[0].profile.layout_nodes
+    let prims_first = cx.app.windows[0].profile.primitives
+    assert(cx.app.windows[0].profile.rendered_views == 1)
+    assert(cx.app.windows[0].profile.reused_views == 0)
+    assert(nodes_first >= 7)
+
+    // Inactive window throttles frames closer than 33.3ms
+    assert(cx.app.windows[0].should_throttle(10_000_000i64, PowerMode.Normal, ThermalState.Nominal))
+    assert(not cx.app.windows[0].should_throttle(40_000_000i64, PowerMode.Normal, ThermalState.Nominal))
+
+    // Second frame with identical version must skip child layout AND replay cached primitives
+    cx.draw(subtree)
+    assert(cx.app.windows[0].profile.reused_views == 1)
+    assert(cx.app.windows[0].layout.reused_subtrees == 1)
+    assert(cx.app.windows[0].profile.layout_nodes == 1) // skipped building all 6 child layout nodes!
+    assert(cx.app.windows[0].profile.primitives == prims_first)
+
+    // Second frame must ALSO replay cached hitboxes, interactives, and AX nodes even when shifted down by a 40px header!
+    let cached_clickable = vstack([
+        div().id("cached-btn").height(32.0).width(120.0).bg(rgb(0x334155u32)).role(AccessibilityRole.Button).aria_label("CachedBtn").on_click("cached::Hit").text_child("CachedBtn"),
+    ]).id("cached-click-panel").view_cache("click_panel", 1u64).width(200.0).height(60.0)
+    var ui = UiSession.open(300.0, 200.0, "CachedClick")
+    ui.render(vstack([cached_clickable.copy()]).size_full())
+    // Frame 2: insert a 40px header above the cached view so its origin shifts down by +40px!
+    ui.render(vstack([
+        div().id("hdr-shift").height(40.0).width(200.0),
+        cached_clickable,
+    ]).size_full())
+    assert(ui.cx.app.windows[0].profile.reused_views == 1)
+    let hit_cmds = ui.click(Loc.button("CachedBtn"))!
+    assert(hit_cmds.len() == 1 and hit_cmds[0].action_name == "cached::Hit")
+}
+
+@test
+fn test_img_svg_surface_styled_text_and_legible_glyph_pixels() {
+    var cx = TestAppContext.new(200.0f32, 160.0f32)
+    _ = cx.open_window("Elements")
+
+    // 2x2 solid red RGBA image
+    let img_px: List<u8> = [
+        255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8,
+    ]
+    let img_el = Element.img(ImageSource.Rgba { key: String("red2x2"), width: 2, height: 2, pixels: img_px.copy() }).width(24.0).height(24.0)
+
+    // Real SVG <path> triangle (center filled green, top-left corner transparent black!)
+    let svg_el = Element.svg(
+        "tri",
+        String(#"<svg viewBox="0 0 24 24"><path d="M 12 2 L 22 22 L 2 22 Z" fill="currentColor"/></svg>"#).to_bytes(),
+    ).width(24.0).height(24.0).text_color(rgb(0x00ff00u32))
+
+    // Live SurfaceSource with bright blue RGBA buffer registered on Window
+    var surf = SurfaceSource.new(77u64)
+    var spx = List<u8>()
+    for _i in 0usize..(16usize * 16usize) {
+        spx.push(0u8)
+        spx.push(0u8)
+        spx.push(255u8)
+        spx.push(255u8)
+    }
+    _ = surf.submit_rgba(16, 16, spx)
+    cx.app.windows[0].register_surface_source(surf)
+    let surf_el = Element.surface(surf.id, surf.generation).width(24.0).height(24.0)
+
+    // StyledText with highlight color + underline
+    var st = StyledText.new("HI")
+    st.highlights.push(HighlightRange {
+        start: 0usize,
+        end: 2usize,
+        style: HighlightStyle { color: some(rgb(0xffff00u32)), underline: some(UnderlineStyle { thickness: 1.0f32, color: some(rgb(0xffff00u32)), wavy: false }) },
+    })
+    let text_el = Element.styled_text(st).font_size(24.0)
+
+    cx.draw(vstack([img_el, svg_el, surf_el, text_el]).size_full().bg(rgb(0x000000u32)))
+    let fb = cx.capture_frame()
+
+    // Verify Img painted red pixels
+    let p_img = fb.get_pixel(12, 12)
+    assert(p_img[0] > 240u8 and p_img[1] < 10u8 and p_img[2] < 10u8)
+    // Verify SVG <path> triangle painted green in center AND left top-left corner transparent (black background)
+    let p_svg = fb.get_pixel(12, 38)
+    let p_svg_corner = fb.get_pixel(2, 26)
+    assert(p_svg[1] > 240u8 and p_svg[0] < 10u8)
+    assert(p_svg_corner[1] < 10u8)
+    // Verify Surface blitted blue pixels (not skipped!)
+    let p_surf = fb.get_pixel(12, 60)
+    assert(p_surf[2] > 240u8 and p_surf[0] < 10u8)
+    // Verify StyledText painted yellow bitmap glyphs with BOTH inked yellow pixels AND black background gaps (not solid block!)
+    var yellow_ink: usize = 0
+    var dark_gap: usize = 0
+    for y in 72..98 {
+        for x in 0..32 {
+            let p = fb.get_pixel(x, y)
+            if p[0] > 180u8 and p[1] > 180u8 and p[2] < 30u8 { yellow_ink += 1 }
+            if p[0] < 10u8 and p[1] < 10u8 and p[2] < 10u8 { dark_gap += 1 }
+        }
+    }
+    assert(yellow_ink > 15 and dark_gap > 15)
+    assert(cx.app.windows[0].scene.underlines.len() >= 1)
+
+    // Verify ImageSource.Path loads a real PNG from disk and renders red pixels
+    let png_data = SoftwarePixels { width: 2, height: 2, pixels: img_px }.encode_png()
+    stdfs.make_dir_all("artifacts")!
+    stdfs.write("artifacts/test_img_path.png", png_data)!
+    var cx_path = TestAppContext.new(64.0f32, 64.0f32)
+    _ = cx_path.open_window("PathImg")
+    cx_path.draw(
+        div().size_full().bg(rgb(0x000000u32)).child(
+            Element.img(ImageSource.Path(String("artifacts/test_img_path.png"))).width(32.0).height(32.0)
+        )
+    )
+    let p_disk = cx_path.capture_frame().get_pixel(16, 16)
+    assert(p_disk[0] > 240u8 and p_disk[1] < 10u8 and p_disk[2] < 10u8)
+
+    // Verify Element.deferred() paints overlays AFTER later siblings in Z-order
+    var cx_def = TestAppContext.new(80.0f32, 80.0f32)
+    _ = cx_def.open_window("Deferred")
+    cx_def.draw(
+        div().size_full().items([
+            div().id("overlay").absolute().inset_0().deferred(50).bg(rgb(0xff0000u32)),
+            div().id("underlay").size_full().bg(rgb(0x0000ffu32)),
+        ])
+    )
+    let p_def = cx_def.capture_frame().get_pixel(40, 40)
+    assert(p_def[0] > 240u8 and p_def[2] < 10u8)
+
+    // Verify BackgroundExecutor deterministic virtual clock
+    var exec = BackgroundExecutor.new()
+    _ = exec.spawn_deferred("boot")
+    _ = exec.schedule_after(100_000_000i64, "tick")
+    assert(exec.run_until_parked().len() == 1)
+    assert(exec.advance_clock(100_000_000i64).len() == 1)
+}
+
+@test
+fn test_uniform_list_virtualization_and_clip_enforced_click() ! String {
+    var cx = TestAppContext.new(200.0f32, 100.0f32)
+    _ = cx.open_window("VirtualAndClip")
+
+    // UniformList with 50 children of 25px inside 100px viewport must cull off-screen children
+    var ulist = Element.uniform_list("ulist", 50usize, 25.0f32, 0.0f32).size_full()
+    for i in 0..50 {
+        ulist = ulist.child(div().id_indexed("u", usize.wrap(i)).width(200.0).height(25.0).bg(rgb(0x1e293bu32)))
+    }
+    cx.draw(ulist)
+    // Only ~6 visible rows should be painted, not all 50!
+    assert(cx.app.windows[0].scene.quads.len() < 15)
+
+    // Clip-aware click test: a button clipped completely outside an overflow_hidden container MUST fail UiSession.click!
+    var ui = UiSession.open(200.0, 100.0, "ClipTest")
+    let clipped = div().id("clip-box").width(200.0).height(40.0).overflow_hidden().flex_col().items([
+        div().id("top-pad").flex_shrink_0().width(200.0).height(50.0),
+        div().id("hidden-btn").flex_shrink_0().width(100.0).height(30.0).role(AccessibilityRole.Button).aria_label("Clipped").on_click("boom").text_child("Clipped"),
+    ])
+    ui.render(clipped)
+    match ui.click(Loc.button("Clipped")) {
+        ok(_) => panic("clicking a clipped-out button must fail pointer hit-testing"),
+        err(msg) => assert(msg.contains("hit no clickable target")),
+    }
+
+    // Invalid grid_cols must record a warning rather than silently dropping the error
+    let bad_grid = div().grid_cols("invalid((((")
+    assert(bad_grid.props.style_warnings.len() == 1)
+
+    // Modal backdrop BlockMouse test: clicking the dialog backdrop MUST NOT trigger a button behind it!
+    let k = Kit.dark()
+    var modal_ui = UiSession.open(400.0, 300.0, "ModalBlock")
+    let behind_btn = div().id("behind").size_full().role(AccessibilityRole.Button).aria_label("Behind").on_click("behind::Hit").text_child("Behind")
+    let dlg = k.dialog("modal", "Blocking Dialog").body(Element.text("Body")).footer(Element.div()).el()
+    modal_ui.render(k.root_overlays(behind_btn, [dlg]))
+    // Click corner (10, 10) which hits the backdrop above the full-size behind button
+    let blocked_cmds = modal_ui.cx.simulate_click(Point.new(10.0f32, 10.0f32))
+    assert(blocked_cmds.len() == 0)
+
+    // Tab focus -> type_text test: Tabbing to a TextInput must sync focused_element_id so typing targets it!
+    var tab_ui = UiSession.open(320.0, 160.0, "TabFocus")
+    let fh = tab_ui.cx.app.windows[0].new_focus_handle(true)
+    let inp = k.text_field("my-input", TextEditModel.new("", "Type")).focus(fh).label("My Input").el()
+    tab_ui.render(vstack([inp]).size_full().p_2())
+    _ = try tab_ui.press("tab")
+    let typed_cmds = tab_ui.type_text("hi")
+    assert(typed_cmds.len() == 2 and typed_cmds[0].target_id == "my-input" and typed_cmds[0].payload == "h")
+}
+
+@test
+fn test_keymap_json_and_clipboard() ! String {
+    var km = Keymap.new()
+    km.add_binding(try KeyBinding.new("tab", "editor::Indent", some("Editor"), true))
+    let doc = #"[{"context": "Editor", "bindings": {"cmd-s": "editor::Save", "tab": null}}]"#
+    try km.load_json(doc, true)
+    let ctx: List<KeyContext> = [KeyContext.from_name("Editor")]
+    let strokes = try parse_keystrokes("cmd-s", true)
+    match km.match_keystrokes(strokes, ctx) {
+        KeyMatchResult.Matched { action_name, .. } => assert(action_name == "editor::Save"),
+        _ => panic("expected editor::Save from JSON keymap"),
+    }
+    // JSON `"tab": null` wildcard unbind MUST cancel the earlier `"tab"` -> `"editor::Indent"` binding!
+    let tab_strokes = try parse_keystrokes("tab", true)
+    match km.match_keystrokes(tab_strokes, ctx) {
+        KeyMatchResult.None => {},
+        _ => panic("expected JSON null wildcard unbind to cancel tab binding"),
+    }
+    // Parenthesized context predicate precedence test: `!(A && B)` and `(A || B) && C`
+    let ab_ctx: List<KeyContext> = [KeyContext.from_name("A"), KeyContext.from_name("C")]
+    assert(eval_key_context("!(A && B)", ab_ctx))
+    assert(eval_key_context("(A || B) && C", ab_ctx))
+    assert(not eval_key_context("(D || B) && C", ab_ctx))
+
+    var cx = TestAppContext.new(300.0f32, 200.0f32)
+    cx.app.write_to_clipboard(ClipboardItem.from_string_with_metadata("copied", #"{"lang":"calx"}"#))
+    let item = cx.app.read_from_clipboard()!
+    assert(item.text == some(String("copied")))
+    assert(item.metadata == some(String(#"{"lang":"calx"}"#)))
+}
+
+@test
+fn test_animations_and_oklab_gradients() {
+    let anim = Animation.from_ms(200i64).with_easing(EasingKind.EaseOutQuint)
+    let (v0, d0) = anim.sample(0i64, false)
+    let (v1, d1) = anim.sample(200_000_000i64, false)
+    assert(v0 == 0.0f32 and not d0)
+    assert((v1 - 1.0f32).abs() < 1e-4f32 and d1)
+
+    let sp = SpringConfig.default_spring()
+    let s1 = sp.step(SpringState { position: 0.0f32, velocity: 0.0f32 }, 50.0f32, 0.5f32)
+    assert(s1.position > 40.0f32)
+
+    let grad = Background.linear_gradient(
+        90.0f32,
+        LinearColorStop { color: rgb(0xff0000u32), percentage: 0.0f32 },
+        LinearColorStop { color: rgb(0x0000ffu32), percentage: 1.0f32 },
+    ).with_color_space(ColorSpace.Oklab)
+    var s = Scene.new()
+    _ = s.insert_quad(Quad { bounds: Bounds.new(0.0f32, 0.0f32, 100.0f32, 20.0f32), background: grad })
+    assert(compare_scenes(s, s.copy()).equal)
+}
+
+@test
+fn test_kit_devtools_testing_and_lint() ! String {
+    let k = Kit.dark()
+    var ui = UiSession.open(640.0, 480.0, "Integration")
+    var flag = State.new(mut ui.cx.app.states, false, "Checked")
+    let tracks = try parse_grid_template("200px, 1fr")
+    assert(tracks.len() == 2)
+    let grid_st = VirtualGridState.new(1000usize, 2usize, 28.0f32)
+    let content = vstack([
+        k.button("Run Check").id("go").primary().el(),
+        k.checkbox("Accept", flag.peek()).id("chk").el(),
+        k.switch("Dark", true).id("sw").el(),
+        k.data_grid("dg", grid_st).headers(["Key", "Val"]).rows([["k1", "v1"]]).el(),
+    ]).id("main").size_full().gap_2().p_3()
+    let dlg = k.dialog("confirm", "Confirm").body(Element.text("Proceed?")).footer(k.button("OK").id("ok").el()).el()
+    ui.render(k.root_overlays(content, [dlg]))
+    try ui.expect_visible(Loc.role_matching(AccessibilityRole.Button, "^Run"))
+    try ui.expect_visible(Loc.dialog("Confirm"))
+    assert(flag.set(mut ui.cx.app.states, true))
+
+    let snap = capture_inspector_snapshot(ui.cx.app.windows[0])
+    assert(snap.nodes.len() > 5)
+    let insp = render_inspector_panel(snap, KitTheme.dark())
+    assert(insp.children.len() == 3)
+
+    let diags = lint_source("packages/gpx/violation.calx", "import gpx_kit\n")
+    assert(diags.len() == 1 and diags[0].rule_id == "GPX101")
+    let mut_edit = TextEditModel.new("calx")
+    assert(mut_edit.text == "calx")
+}
+
+struct LiveMacTestView {
+    pub clicks: i32 = 0
+    pub keys_seen: i32 = 0
+    pub shortcuts_seen: i32 = 0
+    pub scrolls_seen: i32 = 0
+    pub ime_text: String
+}
+
+impl View for LiveMacTestView {
+    fn render(self, cx: mut ViewCx) -> Element {
+        let k = Kit.from_cx(cx)
+        return k.root(
+            div().id("live-scroll").size_full().overflow_y_scroll().key_context("LiveWin").child(
+                div().id("live-btn").width(200.0).height(240.0).bg(rgb(0x2563ebu32)).role(AccessibilityRole.Button).aria_label("Tap {self.clicks}").on_click("live::Tap").text_child("Tap {self.clicks}")
+            )
+        )
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if cmd.is_action("live::Tap") {
+            self.clicks += 1
+            cx.notify()
+        } else if cmd.is_action("live::Palette") {
+            self.shortcuts_seen += 1
+            cx.notify()
+        } else if cmd.kind == "key_down" and cmd.action_name == "ime_insert" {
+            self.ime_text.push_str(cmd.payload)
+            cx.notify()
+        } else if cmd.kind == "key_down" {
+            self.keys_seen += 1
+            cx.notify()
+        } else if cmd.kind == "scroll" {
+            self.scrolls_seen += 1
+            cx.notify()
+        }
+    }
+}
+
+@test
+fn test_live_macos_window_native_click_and_backend_tables() ! String {
+    // Portable lookup checks for non-macOS backend modules + honest WGPU probe
+    assert(choose_display_server("wayland-0", ":0") == LinuxDisplayServer.Wayland)
+    assert(key_name_from_xkb_keysym(0xFF1Bu32) == "escape")
+    assert(atspi_role_id(AccessibilityRole.Dialog) == 16u32)
+    assert(key_name_from_win32_vk(0x1Bu32) == "escape")
+    assert(dpi_to_scale(192u32) == 2.0f32)
+    assert(uia_control_type_id(AccessibilityRole.Table) == 50036)
+    assert(key_name_from_dom_key("Escape") == "escape")
+    assert(aria_role_name(AccessibilityRole.Switch) == "switch")
+    let wgpu = WgpuRenderer.new(WgpuBackendChoice.Auto)
+    assert(wgpu.native_loaded and wgpu.renderer_info().backend_name.starts_with("wgpu:"))
+    assert(wgpu.renderer_info().is_hardware and wgpu.renderer_info().supports_paths and wgpu.renderer_info().supports_surfaces)
+    let desk = detect_desktop_config()
+    assert(desk.resolved_backend.len() > 0)
+
+    if os() == "macos" {
+        // Real Apple Silicon Metal + CoreText + live AppKit NSWindow mouse/hover/scroll/Cmd+K/NSAccessibility/IME round-trip!
+        assert(native_abi_version() == 2)
+        let gpu = MetalContext.create()
+        assert(gpu.has_metal)
+        var ts = MacTextSystem.create()
+        let fid = ts.resolve_font(Font.default_ui())
+        assert(ts.measure_line_width(fid, "GPUI.Calx", 14.0f32) > 20.0f32)
+
+        var host = MacDesktopHost.open(LiveMacTestView { ime_text: String() }, "Live Mac Test", 200.0, 120.0, true, true)
+        try host.bind_key("cmd-k", "live::Palette", "LiveWin")
+        assert(host.frames_drawn >= 1u64)
+
+        // Verify live NSAccessibility tree published to AppKit!
+        let ax_dump = host.dump_native_ax_tree()
+        assert(ax_dump.contains("Tap 0"))
+
+        // Post real AppKit mouse move, click, scroll wheel, regular key, AND Cmd+K shortcut (keycode 40 = 'k', mods = 8 = GPX_MOD_CMD)!
+        host.post_move_native(100.0f32, 60.0f32)
+        host.post_click_native(100.0f32, 60.0f32)
+        host.post_scroll_native(100.0f32, 60.0f32, 0.0f32, -24.0f32)
+        host.post_key_native(0u16, "a")
+        host.post_key_native(40u16, "k", 8u32)
+        // Also trigger native NSAccessibility Press and NSTextInputClient insertText!
+        host.simulate_ime_insert("日本語")
+        let events = host.pump_events(0.05)
+        assert(events >= 5usize)
+        assert(host.view.clicks == 1)
+        assert(host.view.scrolls_seen >= 1)
+        assert(host.view.keys_seen >= 1)
+        assert(host.view.shortcuts_seen == 1)
+        assert(host.view.ime_text == "日本語")
+
+        // Trigger live NSAccessibility Press on the updated button label ("Tap 1")!
+        let ax_res = host.perform_native_ax_action("Tap 1", 0)
+        assert(ax_res == 1)
+        _ = host.pump_events(0.05)
+        assert(host.view.clicks == 2)
+        host.close()
+    }
+}
+
+@test
+fn test_live_macos_multi_window_isolation_and_ime_queries() ! String {
+    if os() != "macos" {
+        return
+    }
+    var h1 = MacDesktopHost.open(LiveMacTestView { ime_text: String() }, "Win A", 280.0, 180.0, true, true, 10)
+    var h2 = MacDesktopHost.open(LiveMacTestView { ime_text: String() }, "Win B", 280.0, 180.0, true, true, 11)
+
+    // Verify live NSTextInputClient IME bounds query via sync_ime_state -> gpx_window_ime_first_rect!
+    h1.sync_ime_state("hello", 5usize, 5usize, false, 0usize, 0usize, some(Bounds.new(44.0f32, 26.0f32, 2.0f32, 18.0f32)))
+    let r = h1.ime_first_rect_native(0, 5)
+    if let rect = r {
+        assert(rect.width() >= 1.0f32 and rect.height() >= 10.0f32)
+    } else {
+        panic("expected ime_first_rect_native to return bounds")
+    }
+
+    // Post native clicks to BOTH windows before pumping either!
+    // Pumping h1 MUST NOT discard h2's queued native events!
+    h1.post_click_native(100.0f32, 60.0f32)
+    h2.post_click_native(100.0f32, 60.0f32)
+    _ = h1.pump_events(0.05)
+    assert(h1.view.clicks == 1)
+    assert(h2.view.clicks == 0)
+    _ = h2.pump_events(0.05)
+    assert(h2.view.clicks == 1)
+    h1.close()
+    h2.close()
+}
+
+@test
+fn test_window_dispatch_symmetry_drag_capture_on_action_and_cache_hits() ! String {
+    var cx = TestAppContext.new(400.0f32, 300.0f32)
+    _ = cx.open_window("DispatchSymmetry")
+    try cx.app.bind_key("cmd-p", "app::RunCommand", some("EditorPanel"))
+    let tree = Element.div().id("root").size_full().flex_col().key_context("EditorPanel").on_action("app::RunCommand", "panel::Handled").child(
+        // Button containing a child StaticText/role node — clicking inside the child MUST still click the parent button!
+        Element.div().id("parent-btn").w_px(140.0f32).h_px(40.0f32).role(AccessibilityRole.Button).on_click("btn::clicked").child(
+            Element.div().id("inner-badge").w_px(100.0f32).h_px(24.0f32).role(AccessibilityRole.StaticText).text_child("Click Me")
+        )
+    ).child(
+        // Drag-captured slider bar
+        Element.div().id("drag-bar").w_px(200.0f32).h_px(24.0f32).on_mouse_down("drag::start").on_mouse_move("drag::move")
+    ).child(
+        // Cached view subtree
+        Element.div().id("cached-box").view_cache("panel-v1", 1u64).w_px(120.0f32).h_px(40.0f32).text_child("Cached")
+    )
+    cx.draw(tree.copy())
+    // First draw: cache miss -> hit_count == 0
+    if let e0 = cx.app.windows[0].view_cache.find("panel-v1") {
+        assert(e0.hit_count == 0u64)
+    } else {
+        panic("expected panel-v1 in view_cache")
+    }
+    // Second draw: cache hit -> hit_count == 1
+    cx.draw(tree.copy())
+    if let e1 = cx.app.windows[0].view_cache.find("panel-v1") {
+        assert(e1.hit_count == 1u64)
+    } else {
+        panic("expected panel-v1 in view_cache")
+    }
+
+    // Click inside the child badge at (30, 12) -> parent button's click fires!
+    let click_cmds = cx.simulate_click(Point.new(30.0f32, 12.0f32))
+    assert(click_cmds.len() == 1 and click_cmds[0].action_name == "btn::clicked")
+
+    // Press on drag-bar at (20, 50), then drag OUTSIDE its bounds to (350, 220) -> pointer capture still dispatches drag::move!
+    let _down = cx.app.windows[0].dispatch_input(PlatformInput.MouseDown(MouseDownEvent {
+        button: MouseButton.Left,
+        position: Point.new(20.0f32, 50.0f32),
+        modifiers: Modifiers(),
+        click_count: 1,
+    }), cx.app.keymap)
+    let drag_cmds = cx.app.windows[0].dispatch_input(PlatformInput.MouseMove(MouseMoveEvent {
+        position: Point.new(350.0f32, 220.0f32),
+        pressed_button: some(MouseButton.Left),
+        modifiers: Modifiers(),
+    }), cx.app.keymap)
+    assert(drag_cmds.len() == 1 and drag_cmds[0].action_name == "drag::move" and drag_cmds[0].target_id == "drag-bar")
+
+    // Press Cmd+P -> Element.on_action routes "app::RunCommand" to "panel::Handled" on target "root"!
+    let key_cmds = cx.app.windows[0].dispatch_input(PlatformInput.KeyDown(KeyDownEvent {
+        keystroke: Keystroke { key: String("p"), key_char: some(String("p")), modifiers: Modifiers { platform: true } },
+        is_held: false,
+    }), cx.app.keymap)
+    assert(key_cmds.len() == 1 and key_cmds[0].action_name == "panel::Handled" and key_cmds[0].target_id == "root")
+}
+
+struct LiveImeFieldView {
+    pub value: String
+    pub ime_inserts: i32 = 0
+}
+
+impl View for LiveImeFieldView {
+    fn render(self, cx: mut ViewCx) -> Element {
+        return Element.div().id("ime-root").size_full().bg(cx.theme.background).child(
+            Element.div().id("ime-input").w_px(200.0f32).h_px(40.0f32).role(AccessibilityRole.TextInput).aria_value(self.value).on_click("focus_ime").text_child(self.value)
+        )
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if cmd.action_name == "ime_insert" {
+            self.value.push_str(cmd.payload)
+            self.ime_inserts += 1
+            cx.notify()
+        }
+    }
+}
+
+@test
+fn test_live_macos_post_key_routes_through_interpret_key_events_ime() {
+    if os() != "macos" {
+        return
+    }
+    var host = MacDesktopHost.open(LiveImeFieldView { value: String() }, "Live IME", 240.0, 120.0, true, true)
+    // Click TextInput so focused_element_id = "ime-input" -> draw_frame sets accepts_text = 1!
+    host.post_click_native(40.0f32, 20.0f32)
+    _ = host.pump_events(0.05)
+    host.draw_frame()
+    // Post a REAL AppKit NSKeyDown ('a', keycode 0) — cb_win_event returns 0, so AppKit runs [NSView interpretKeyEvents:] -> cb_ime_replace -> ime_insert!
+    host.post_key_native(0u16, "a")
+    _ = host.pump_events(0.05)
+    assert(host.view.ime_inserts >= 1 and host.view.value == "a")
+    host.close()
+}
+
+@test
+fn test_scroll_clipped_view_cache_sibling_on_action_and_headless_emoji() ! String {
+    // 1. Scroll-clipped view_cache: replayed scene primitives MUST stay clipped inside viewport height 40!
+    var cx = TestAppContext.new(200.0f32, 120.0f32)
+    _ = cx.open_window("ScrollCache")
+    let make_scroll = |offset_y: f32| {
+        var box_el = Element.div().id("scroller").w_px(200.0f32).h_px(40.0f32).overflow_y_scroll().child(
+            Element.div().id("cached-card").view_cache("card-v1", 1u64).w_px(180.0f32).h_px(80.0f32).child(
+                Element.div().id("inner-red").w_px(160.0f32).h_px(70.0f32).bg(rgb(0xff0000u32)).text_child("Hi 🚀")
+            )
+        )
+        box_el.props.scroll_offset = Point.new(0.0f32, offset_y)
+        box_el
+    }
+    cx.draw(make_scroll(0.0f32))
+    cx.draw(make_scroll(30.0f32))
+    assert(cx.app.windows[0].profile.reused_views == 1)
+    // Headless emoji 4bpp polychrome sprite MUST have rendered into poly_sprites without corruption!
+    assert(cx.app.windows[0].scene.poly_sprites.len() >= 1)
+    for q in cx.app.windows[0].scene.quads {
+        assert(q.content_mask.bottom() <= 40.5f32)
+    }
+
+    // 2. Sibling on_action isolation: focusing inside panel-a MUST route shared::Act to a::Hit, NOT sibling panel-b!
+    var cx2 = TestAppContext.new(300.0f32, 200.0f32)
+    _ = cx2.open_window("SiblingAction")
+    try cx2.app.bind_key("cmd-r", "shared::Act", some("Panel"))
+    let sib_tree = Element.div().id("root").size_full().flex_row().child(
+        Element.div().id("panel-a").w_px(140.0f32).h_px(100.0f32).key_context("Panel").on_action("shared::Act", "a::Hit").child(
+            Element.div().id("btn-a").w_px(100.0f32).h_px(40.0f32).on_click("focus-a")
+        )
+    ).child(
+        Element.div().id("panel-b").w_px(140.0f32).h_px(100.0f32).key_context("Panel").on_action("shared::Act", "b::Hit").child(
+            Element.div().id("btn-b").w_px(100.0f32).h_px(40.0f32).on_click("focus-b")
+        )
+    )
+    cx2.draw(sib_tree)
+    _ = cx2.simulate_click(Point.new(20.0f32, 20.0f32))
+    let acmds = cx2.app.windows[0].dispatch_input(PlatformInput.KeyDown(KeyDownEvent {
+        keystroke: Keystroke { key: String("r"), key_char: some(String("r")), modifiers: Modifiers { platform: true } },
+        is_held: false,
+    }), cx2.app.keymap)
+    assert(acmds.len() == 1 and acmds[0].action_name == "a::Hit" and acmds[0].target_id == "panel-a")
+}
+
+struct LiveTextEditView {
+    pub model: TextEditModel
+}
+
+impl View for LiveTextEditView {
+    fn render(self, cx: mut ViewCx) -> Element {
+        return Element.div().id("te-root").size_full().bg(cx.theme.background).child(
+            render_text_input("live-input", self.model, cx.theme, none, "Live Input", true).w_px(260.0f32).h_px(40.0f32)
+        )
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if handle_text_input_command(mut self.model, "live-input", cmd) {
+            cx.notify()
+        }
+    }
+}
+
+@test
+fn test_loop5_view_cache_unhover_backdrop_click_proportional_caret_and_mac_ime_range() {
+    // 1. Non-sticky view_cache hover/unhover: hovering renders green, unhovering MUST miss cache and restore red!
+    var cx = TestAppContext.new(200.0f32, 100.0f32)
+    _ = cx.open_window("NonStickyHover")
+    let make_hover_tree = || {
+        var hv = StyleRefinement.empty()
+        hv.background = some(Background.solid(rgb(0x00ff00u32)))
+        Element.div().id("root").size_full().child(
+            Element.div().id("cached-wrap").view_cache("hover-card", 1u64).w_px(120.0f32).h_px(60.0f32).child(
+                Element.div().id("hover-btn").w_px(100.0f32).h_px(50.0f32).bg(rgb(0xff0000u32)).hover_style(hv).on_click("hit")
+            )
+        )
+    }
+    cx.draw(make_hover_tree())
+    let p_idle = cx.app.windows[0].capture_software_frame()
+    let o0 = usize.wrap((20 * p_idle.width + 20) * 4)
+    assert(p_idle.pixels[o0] > 240u8 and p_idle.pixels[o0 + 1usize] < 15u8)
+    // Hover inside button -> green!
+    _ = cx.app.windows[0].dispatch_input(PlatformInput.MouseMove(MouseMoveEvent { position: Point.new(20.0f32, 20.0f32) }), cx.app.keymap)
+    cx.draw(make_hover_tree())
+    let p_hov = cx.app.windows[0].capture_software_frame()
+    assert(p_hov.pixels[o0 + 1usize] > 240u8 and p_hov.pixels[o0] < 15u8)
+    // Second frame still hovering -> cache HIT!
+    cx.draw(make_hover_tree())
+    assert(cx.app.windows[0].profile.reused_views == 1)
+    // Move pointer OUTSIDE -> unhovered -> MUST miss cache and repaint red (NOT sticky green)!
+    _ = cx.app.windows[0].dispatch_input(PlatformInput.MouseMove(MouseMoveEvent { position: Point.new(180.0f32, 90.0f32) }), cx.app.keymap)
+    cx.draw(make_hover_tree())
+    assert(cx.app.windows[0].profile.reused_views == 0)
+    let p_unhov = cx.app.windows[0].capture_software_frame()
+    assert(p_unhov.pixels[o0] > 240u8 and p_unhov.pixels[o0 + 1usize] < 15u8)
+
+    // 2. block_mouse modal backdrop with its OWN on_click dismisses modal AND blocks background button!
+    var cx_m = TestAppContext.new(200.0f32, 120.0f32)
+    _ = cx_m.open_window("ModalBackdrop")
+    let modal_tree = Element.div().id("root").relative().size_full().child(
+        Element.div().id("bg-btn").w_px(180.0f32).h_px(100.0f32).on_click("bg_clicked")
+    ).child(
+        Element.div().id("backdrop").absolute().left(Length.Px(0.0f32)).top(Length.Px(0.0f32)).w_px(180.0f32).h_px(100.0f32).block_mouse().on_click("dismiss_modal")
+    )
+    cx_m.draw(modal_tree)
+    let mcmds = cx_m.simulate_click(Point.new(50.0f32, 50.0f32))
+    assert(mcmds.len() == 1 and mcmds[0].action_name == "dismiss_modal")
+
+    // 5. Empty marked text & empty insertText("") clear marked_start/marked_end cleanly & strip newlines in single-line mode
+    var m_ime = TextEditModel.new("hi", "Type", false, false)
+    m_ime.set_marked_text("a\nb")
+    assert(m_ime.text == "hiab" and m_ime.marked_start == some(2usize))
+    m_ime.set_marked_text("")
+    assert(m_ime.text == "hi" and m_ime.marked_start == none and m_ime.marked_end == none)
+    m_ime.set_marked_text("pre")
+    assert(m_ime.text == "hipre")
+    m_ime.insert_text("")
+    assert(m_ime.text == "hi" and m_ime.marked_start == none and m_ime.marked_end == none)
+
+    // 6. SoftwareAtlas.clear() invalidates view_cache & dispatch_ax_action(Increment) emits ax_increment
+    cx.app.windows[0].atlas.clear()
+    cx.draw(make_hover_tree())
+    assert(cx.app.windows[0].profile.reused_views == 0)
+    let ax_inc = cx.app.windows[0].dispatch_ax_action("hover-btn", AccessibilityAction.Increment)
+    assert(ax_inc.len() == 1 and ax_inc[0].payload == "ax_increment")
+
+    if os() == "macos" {
+        // 3. Proportional CoreText caret measurement ("WWWWWW" wider than "iiiiii") + macOS IME replacement range + clean GpxGpu release!
+        var host_n = MacDesktopHost.open(LiveTextEditView { model: TextEditModel.new("iiiiii", "Type") }, "CaretNarrow", 320.0, 140.0, true, true)
+        let caret_narrow = host_n.app.windows[0].ax_tree.find_by_id("live-input")!.caret_x_offset
+        host_n.close()
+
+        var host_w = MacDesktopHost.open(LiveTextEditView { model: TextEditModel.new("WWWWWW", "Type") }, "CaretWide", 320.0, 140.0, true, true)
+        let caret_wide = host_w.app.windows[0].ax_tree.find_by_id("live-input")!.caret_x_offset
+        assert(caret_wide > caret_narrow + 10.0f32)
+
+        // Live macOS IME replacement range on "cafe": focus input, replace UTF-16 range [3, 4) ("e") with "é" -> "café"!
+        host_w.view.model = TextEditModel.new("cafe", "Type")
+        host_w.draw_frame()
+        host_w.post_click_native(40.0f32, 24.0f32)
+        _ = host_w.pump_events(0.02)
+        host_w.draw_frame()
+        host_w.simulate_ime_insert_range(3, 4, "é")
+        _ = host_w.pump_events(0.02)
+        assert(host_w.view.model.text == "café")
+
+        // 4. CursorStyle 1:1 native macOS cursor verification (PointingHand -> pointingHand, NOT resizeLeftRight!)
+        assert(describe_cursor_native(i32(CursorStyle.PointingHand)).starts_with("pointingHand|"))
+        assert(describe_cursor_native(i32(CursorStyle.IBeam)).starts_with("IBeam|"))
+        assert(describe_cursor_native(i32(CursorStyle.ResizeLeftRight)).starts_with("resizeLeftRight|"))
+        assert(describe_cursor_native(i32(CursorStyle.Crosshair)).starts_with("crosshair|"))
+
+        // 7. Focus move from composing text field to non-text element clears IME marked state (follow-up key NOT swallowed!)
+        host_w.simulate_ime_mark("にほん")
+        _ = host_w.pump_events(0.02)
+        let text_before_blur = host_w.view.model.text.copy()
+        host_w.post_click_native(290.0f32, 120.0f32)
+        _ = host_w.pump_events(0.02)
+        host_w.draw_frame()
+        assert(host_w.app.windows[0].focused_element_id == none)
+        host_w.post_key_native(0u16, "a")
+        _ = host_w.pump_events(0.02)
+        assert(host_w.view.model.text == text_before_blur)
+        host_w.close()
+    }
+    // 8. Real cross-platform Linux & Windows DesktopHosts rendering real GPU frames + glyph pixels via wgpu + cosmic-text + AccessKit!
+    var lhost = LinuxDesktopHost.open_with_cx(LiveTextEditView { model: TextEditModel.new("Hello Linux", "Type") }, ViewCx.new(true), "LinuxWgpu", 240.0, 120.0)
+    let lpx = lhost.draw_wgpu_frame()!
+    assert(lpx.width == 240 and lpx.height == 120 and lhost.host.frames_drawn == 1u64)
+    assert(lhost.host.renderer.timings.len() == 1 and lhost.host.renderer.timings[0].submit_ms > 0.0)
+    assert(lhost.host.app.windows[0].scene.mono_sprites.len() >= 10)
+    var l_bright_text_px = 0usize
+    for y in 0..120 {
+        for x in 0..240 {
+            let p = lpx.get_pixel(x, y)
+            if p[0] > 180u8 and p[1] > 180u8 and p[2] > 180u8 { l_bright_text_px += 1usize }
+        }
+    }
+    assert(l_bright_text_px > 20usize)
+    let l_ax = lhost.accesskit_summary()
+    assert(l_ax.contains("accesskit(nodes=") and l_ax.contains("Window"))
+
+    var whost = WindowsDesktopHost.open_with_cx(LiveTextEditView { model: TextEditModel.new("Hello Win32", "Type") }, ViewCx.new(true), "WinWgpu", 240.0, 120.0)
+    let wpx = whost.draw_wgpu_frame()!
+    assert(wpx.width == 240 and wpx.height == 120 and whost.host.frames_drawn == 1u64)
+    assert(whost.host.renderer.timings.len() == 1 and whost.host.renderer.timings[0].submit_ms > 0.0)
+    assert(whost.host.app.windows[0].scene.mono_sprites.len() >= 10)
+    var w_bright_text_px = 0usize
+    for y in 0..120 {
+        for x in 0..240 {
+            let p = wpx.get_pixel(x, y)
+            if p[0] > 180u8 and p[1] > 180u8 and p[2] > 180u8 { w_bright_text_px += 1usize }
+        }
+    }
+    assert(w_bright_text_px > 20usize)
+    let w_ax = whost.accesskit_summary()
+    assert(w_ax.contains("accesskit(nodes=") and w_ax.contains("Window"))
+}

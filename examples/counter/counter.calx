@@ -1,0 +1,49 @@
+/// Counter example (ports examples/Counter and examples/CounterTests): real DesktopApp launch + headless UI tests.
+import gpx.element.{Element, UiCommand}
+import gpx.ui.{vstack}
+import gpx.view.{View, ViewCx}
+import gpx_desktop.{DesktopApp}
+import gpx_kit.{Kit}
+import gpx_testing.{UiSession}
+
+pub struct CounterApp {
+    pub count: i32 = 0
+}
+
+impl View for CounterApp {
+    fn render(self, cx: mut ViewCx) -> Element {
+        cx.bind_key("up", "counter::Increment", "Counter")
+        cx.bind_key("down", "counter::Decrement", "Counter")
+        let k = Kit.from_cx(cx)
+        return k.root(
+            vstack([
+                k.button("Clicks: {self.count}").id("counter-btn").primary().on_click("counter::Increment").el(),
+                k.button("Decrement").id("dec-btn").secondary().on_click("counter::Decrement").el(),
+            ]).id("counter-root").size_full().center().gap_3().key_context("Counter")
+        )
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if cmd.is_action("counter::Increment") {
+            self.count += 1
+            cx.notify()
+        } else if cmd.is_action("counter::Decrement") {
+            self.count -= 1
+            cx.notify()
+        }
+    }
+}
+
+fn main() {
+    let res = DesktopApp.run(CounterApp(), "GPUI.Calx Counter", 360.0, 240.0)
+    println("Counter ran on {res.backend}: frames={res.frames_drawn}, primitives={res.primitives}")
+}
+
+@test
+fn test_counter_example() ! String {
+    var app = UiSession.mount(CounterApp(), 360.0, 240.0, "Counter")
+    try app.click_button("Clicks: 0")
+    try app.press("up up")
+    assert(app.view.count == 3)
+    try app.expect_button("Clicks: 3")
+}

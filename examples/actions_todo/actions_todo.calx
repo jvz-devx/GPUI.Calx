@@ -1,0 +1,115 @@
+/// ActionsTodo example (ports examples/ActionsTodo): shared TodoStore entity across multiple windows with observers & events.
+import gpx.accessibility.{AccessibilityRole}
+import gpx.app.{App}
+import gpx.element.{Element}
+import gpx.entity.{Entity}
+import gpx.platform.{WindowOptions}
+import gpx.ui.{col, heading, label, vstack}
+import gpx_kit.{Kit}
+import gpx_platform_headless.{HeadlessTextSystem}
+
+pub struct TodoItem {
+    pub id: i32
+    pub title: String
+    pub done: bool = false
+}
+
+pub struct TodoStore {
+    pub next_id: i32 = 1
+    pub items: List<TodoItem>
+}
+
+impl TodoStore {
+    pub fn new() -> TodoStore {
+        return TodoStore { next_id: 1, items: List<TodoItem>() }
+    }
+
+    pub fn add(mut self, title: String) -> i32 {
+        let id = self.next_id
+        self.next_id += 1
+        self.items.push(TodoItem { id, title: title.copy(), done: false })
+        return id
+    }
+
+    pub fn toggle(mut self, id: i32) {
+        for it in mut self.items {
+            if it.id == id {
+                it.done = not it.done
+            }
+        }
+    }
+
+    pub fn completed_count(self) -> usize {
+        var n: usize = 0
+        for it in self.items {
+            if it.done { n += 1 }
+        }
+        return n
+    }
+}
+
+fn render_todo_list(store: TodoStore, k: Kit) -> Element {
+    var list = col().id("todo-list").size_full().gap_2().p_4().key_context("TodoList").child(
+        heading("Todos ({store.completed_count()}/{store.items.len()} done)")
+    )
+    for it in store.items {
+        list = list.child(k.checkbox(it.title, it.done).id("todo-{it.id}").on_change("todo::Toggle").el())
+    }
+    return k.root(list.child(k.button("Add item").id("add-todo").primary().el()))
+}
+
+fn render_summary(store: TodoStore, k: Kit) -> Element {
+    return k.root(
+        vstack([
+            heading("Summary"),
+            label("Total: {store.items.len()}, Completed: {store.completed_count()}"),
+        ]).id("summary").size_full().gap_2().p_4().role(AccessibilityRole.Group)
+    )
+}
+
+fn run_actions_todo_check() -> (usize, usize) {
+    var app = App.new()
+    let store: Entity<TodoStore> = app.new_entity(TodoStore.new(), "TodoStore")
+    let summary_view = app.new_entity(0, "SummaryView")
+    _ = app.entities.observe(store.entity_id(), summary_view.entity_id())
+
+    let w1 = app.open_window(WindowOptions.default_options("Todo List"))
+    let w2 = app.open_window(WindowOptions.default_options("Summary"))
+
+    var lease = app.entities.lease(store)
+    var id1: i32 = 0
+    if let boxed = mut lease.value {
+        id1 = boxed.value.add("Port GPUI core")
+        _ = boxed.value.add("Verify Metal & CoreText")
+        boxed.value.toggle(id1)
+    }
+    app.entities.return_lease(mut lease)
+    app.notify(store.entity_id())
+    app.entities.emit(store.entity_id(), "ItemToggled", "{id1}")
+
+    var ts = HeadlessTextSystem.new()
+    let k = Kit.dark()
+    let snap = app.entities.read(store, |s| s.copy())
+    if let i1 = app.window_index(w1) {
+        app.windows[i1].draw(render_todo_list(snap, k), mut ts)
+    }
+    if let i2 = app.window_index(w2) {
+        app.windows[i2].draw(render_summary(snap, k), mut ts)
+    }
+    let dirty = app.entities.take_dirty()
+    assert(dirty.len() == 2)
+    assert(app.close_window(w2))
+    assert(app.windows.len() == 1)
+    return (snap.items.len(), snap.completed_count())
+}
+
+fn main() {
+    let (total, done) = run_actions_todo_check()
+    println("ActionsTodo verified: total={total}, completed={done}")
+}
+
+@test
+fn test_actions_todo_multi_window() {
+    let (total, done) = run_actions_todo_check()
+    assert(total == 2 and done == 1)
+}

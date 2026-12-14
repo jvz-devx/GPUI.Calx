@@ -1,0 +1,41 @@
+/// StyleGallery example (ports examples/StyleGallery): Flexbox, CSS Grid, gradients, patterns, shadows, truncation, and line-clamp.
+import gpx.color.{Rgba, rgb}
+import gpx.element.{Element}
+import gpx.geometry.{Point}
+import gpx.style.{Background, BoxShadow, ColorSpace, LinearColorStop}
+import gpx.text_style.{TextOverflow}
+import gpx.ui.{div, grid}
+import gpx_platform_headless.{TestAppContext}
+
+pub fn build_style_gallery() -> Element {
+    let gradient = Background.linear_gradient(
+        135.0f32,
+        LinearColorStop { color: rgb(0x6366f1u32), percentage: 0.0f32 },
+        LinearColorStop { color: rgb(0x06b6d4u32), percentage: 1.0f32 },
+    ).with_color_space(ColorSpace.Oklab)
+
+    let shadow = BoxShadow { color: Rgba.new(0.0f32, 0.0f32, 0.0f32, 0.35f32), offset: Point.new(0.0f32, 4.0f32), blur_radius: 12.0f32 }
+
+    return grid("1fr 1fr").id("style-gallery").size_full().p_4().gap_3().bg(rgb(0x0f172au32)).grid_rows("80px 80px").items([
+        div().id("card-grad").height(80.0).p_3().bg_fill(gradient).rounded_lg().shadow(shadow).text_child("Oklab Gradient"),
+        div().id("card-slash").height(80.0).p_3().bg_fill(Background.pattern_slash(rgb(0xf59e0bu32), 4.0f32, 6.0f32)).border_1().border_color(rgb(0x475569u32)).rounded_lg().text_child("Pattern Slash"),
+        div().id("card-trunc").height(80.0).p_3().bg(rgb(0x1e293bu32)).rounded_lg().text_overflow(TextOverflow.TruncateMiddle).text_child("/workspace/GPUI.Calx/packages/gpx/layout.calx"),
+        div().id("card-clamp").height(80.0).p_3().bg(rgb(0x1e293bu32)).rounded_lg().line_clamp(2).text_child("Multi-line paragraph demonstrating UAX #14 wrapping and two-line clamping with ellipsis."),
+    ])
+}
+
+fn main() {
+    var cx = TestAppContext.new(640.0f32, 240.0f32)
+    _ = cx.open_window("StyleGallery")
+    cx.draw(build_style_gallery())
+    println("StyleGallery verified: layout_nodes={cx.app.windows[0].profile.layout_nodes}, primitives={cx.app.windows[0].profile.primitives}")
+}
+
+@test
+fn test_style_gallery_layout() {
+    var cx = TestAppContext.new(640.0f32, 240.0f32)
+    _ = cx.open_window("StyleGallery")
+    cx.draw(build_style_gallery())
+    assert(cx.app.windows[0].profile.layout_nodes >= 5)
+    assert(cx.app.windows[0].profile.primitives >= 4)
+}

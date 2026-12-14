@@ -1,0 +1,16 @@
+artifacts/
+build/
+dist/
+target/
+native/gpx_cross_rs/target/
+*.o
+*.a
+*.dylib
+*.so
+*.dll
+*.exe
+*.pdb
+*.air
+*.metallib
+.DS_Store
+calx.lock

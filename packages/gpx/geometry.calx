@@ -1,0 +1,368 @@
+/// 2D geometry primitives in logical or device pixels. Origin is top-left, y grows downward.
+
+pub enum Axis: u8 {
+    Horizontal = 0
+    Vertical = 1
+}
+
+pub struct Point {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+}
+
+impl Point {
+    pub fn zero() -> Point {
+        return Point { x: 0.0f32, y: 0.0f32 }
+    }
+
+    pub fn new(x: f32, y: f32) -> Point {
+        return Point { x, y }
+    }
+
+    pub fn scale(self, s: f32) -> Point {
+        return Point { x: self.x * s, y: self.y * s }
+    }
+
+    pub fn distance_to(self, other: Point) -> f32 {
+        let dx = self.x - other.x
+        let dy = self.y - other.y
+        return (dx * dx + dy * dy).sqrt()
+    }
+}
+
+impl Add<Point> for Point {
+    fn add(self, other: Point) -> Point {
+        return Point { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+impl Sub<Point> for Point {
+    fn sub(self, other: Point) -> Point {
+        return Point { x: self.x - other.x, y: self.y - other.y }
+    }
+}
+
+impl Mul<f32> for Point {
+    fn mul(self, other: f32) -> Point {
+        return Point { x: self.x * other, y: self.y * other }
+    }
+}
+
+impl Neg for Point {
+    fn neg(self) -> Point {
+        return Point { x: -self.x, y: -self.y }
+    }
+}
+
+pub struct Size {
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+}
+
+impl Size {
+    pub fn zero() -> Size {
+        return Size { width: 0.0f32, height: 0.0f32 }
+    }
+
+    pub fn new(width: f32, height: f32) -> Size {
+        return Size { width, height }
+    }
+
+    pub fn scale(self, s: f32) -> Size {
+        return Size { width: self.width * s, height: self.height * s }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.width <= 0.0f32 or self.height <= 0.0f32
+    }
+}
+
+impl Mul<f32> for Size {
+    fn mul(self, other: f32) -> Size {
+        return Size { width: self.width * other, height: self.height * other }
+    }
+}
+
+pub struct Edges {
+    pub top: f32 = 0.0f32
+    pub right: f32 = 0.0f32
+    pub bottom: f32 = 0.0f32
+    pub left: f32 = 0.0f32
+}
+
+impl Edges {
+    pub fn zero() -> Edges {
+        return Edges { top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 }
+    }
+
+    pub fn all(v: f32) -> Edges {
+        return Edges { top: v, right: v, bottom: v, left: v }
+    }
+
+    pub fn xy(horizontal: f32, vertical: f32) -> Edges {
+        return Edges { top: vertical, right: horizontal, bottom: vertical, left: horizontal }
+    }
+
+    pub fn scale(self, s: f32) -> Edges {
+        return Edges { top: self.top * s, right: self.right * s, bottom: self.bottom * s, left: self.left * s }
+    }
+
+    pub fn is_zero(self) -> bool {
+        return self.top == 0.0f32 and self.right == 0.0f32 and self.bottom == 0.0f32 and self.left == 0.0f32
+    }
+
+    pub fn horizontal(self) -> f32 {
+        return self.left + self.right
+    }
+
+    pub fn vertical(self) -> f32 {
+        return self.top + self.bottom
+    }
+}
+
+pub struct Corners {
+    pub top_left: f32 = 0.0f32
+    pub top_right: f32 = 0.0f32
+    pub bottom_right: f32 = 0.0f32
+    pub bottom_left: f32 = 0.0f32
+}
+
+impl Corners {
+    pub fn zero() -> Corners {
+        return Corners { top_left: 0.0f32, top_right: 0.0f32, bottom_right: 0.0f32, bottom_left: 0.0f32 }
+    }
+
+    pub fn all(v: f32) -> Corners {
+        return Corners { top_left: v, top_right: v, bottom_right: v, bottom_left: v }
+    }
+
+    pub fn scale(self, s: f32) -> Corners {
+        return Corners {
+            top_left: self.top_left * s,
+            top_right: self.top_right * s,
+            bottom_right: self.bottom_right * s,
+            bottom_left: self.bottom_left * s,
+        }
+    }
+
+    pub fn max_radius(self) -> f32 {
+        let a = max_f32(self.top_left, self.top_right)
+        let b = max_f32(self.bottom_right, self.bottom_left)
+        return max_f32(a, b)
+    }
+}
+
+pub struct Bounds {
+    pub origin: Point = Point()
+    pub size: Size = Size()
+}
+
+impl Bounds {
+    pub fn zero() -> Bounds {
+        return Bounds { origin: Point.zero(), size: Size.zero() }
+    }
+
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Bounds {
+        return Bounds { origin: Point { x, y }, size: Size { width, height } }
+    }
+
+    pub fn from_origin_size(origin: Point, size: Size) -> Bounds {
+        return Bounds { origin, size }
+    }
+
+    pub fn from_corners(top_left: Point, bottom_right: Point) -> Bounds {
+        return Bounds {
+            origin: top_left,
+            size: Size { width: bottom_right.x - top_left.x, height: bottom_right.y - top_left.y },
+        }
+    }
+
+    pub fn left(self) -> f32 {
+        return self.origin.x
+    }
+
+    pub fn top(self) -> f32 {
+        return self.origin.y
+    }
+
+    pub fn right(self) -> f32 {
+        return self.origin.x + self.size.width
+    }
+
+    pub fn bottom(self) -> f32 {
+        return self.origin.y + self.size.height
+    }
+
+    pub fn width(self) -> f32 {
+        return self.size.width
+    }
+
+    pub fn height(self) -> f32 {
+        return self.size.height
+    }
+
+    pub fn center(self) -> Point {
+        return Point { x: self.origin.x + self.size.width * 0.5f32, y: self.origin.y + self.size.height * 0.5f32 }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.size.width <= 0.0f32 or self.size.height <= 0.0f32
+    }
+
+    pub fn contains(self, p: Point) -> bool {
+        return p.x >= self.left() and p.x < self.right() and p.y >= self.top() and p.y < self.bottom()
+    }
+
+    pub fn intersect(self, other: Bounds) -> Bounds {
+        let l = max_f32(self.left(), other.left())
+        let t = max_f32(self.top(), other.top())
+        let r = min_f32(self.right(), other.right())
+        let b = min_f32(self.bottom(), other.bottom())
+        return Bounds.new(l, t, max_f32(0.0f32, r - l), max_f32(0.0f32, b - t))
+    }
+
+    pub fn intersects(self, other: Bounds) -> bool {
+        return self.left() < other.right() and other.left() < self.right() and self.top() < other.bottom() and other.top() < self.bottom()
+    }
+
+    pub fn union_with(self, other: Bounds) -> Bounds {
+        if self.is_empty() {
+            return other
+        }
+        if other.is_empty() {
+            return self
+        }
+        let l = min_f32(self.left(), other.left())
+        let t = min_f32(self.top(), other.top())
+        let r = max_f32(self.right(), other.right())
+        let b = max_f32(self.bottom(), other.bottom())
+        return Bounds.new(l, t, r - l, b - t)
+    }
+
+    pub fn offset(self, delta: Point) -> Bounds {
+        return Bounds { origin: self.origin + delta, size: self.size }
+    }
+
+    pub fn inset(self, e: Edges) -> Bounds {
+        return Bounds.new(
+            self.left() + e.left,
+            self.top() + e.top,
+            max_f32(0.0f32, self.width() - e.left - e.right),
+            max_f32(0.0f32, self.height() - e.top - e.bottom),
+        )
+    }
+
+    pub fn expand(self, amount: f32) -> Bounds {
+        return Bounds.new(
+            self.left() - amount,
+            self.top() - amount,
+            max_f32(0.0f32, self.width() + amount * 2.0f32),
+            max_f32(0.0f32, self.height() + amount * 2.0f32),
+        )
+    }
+
+    pub fn scale(self, s: f32) -> Bounds {
+        return Bounds { origin: self.origin * s, size: self.size * s }
+    }
+}
+
+pub struct IntSize {
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+impl IntSize {
+    pub fn zero() -> IntSize {
+        return IntSize { width: 0, height: 0 }
+    }
+
+    pub fn new(width: i32, height: i32) -> IntSize {
+        return IntSize { width, height }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.width <= 0 or self.height <= 0
+    }
+}
+
+pub struct IntBounds {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+impl IntBounds {
+    pub fn new(x: i32, y: i32, width: i32, height: i32) -> IntBounds {
+        return IntBounds { x, y, width, height }
+    }
+
+    pub fn size(self) -> IntSize {
+        return IntSize { width: self.width, height: self.height }
+    }
+
+    pub fn right(self) -> i32 {
+        return self.x + self.width
+    }
+
+    pub fn bottom(self) -> i32 {
+        return self.y + self.height
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.width <= 0 or self.height <= 0
+    }
+}
+
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    return if a < b { a } else { b }
+}
+
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    return if a > b { a } else { b }
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+pub fn min_i32(a: i32, b: i32) -> i32 {
+    return if a < b { a } else { b }
+}
+
+pub fn max_i32(a: i32, b: i32) -> i32 {
+    return if a > b { a } else { b }
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+@test
+fn test_geometry_ops() {
+    let a = Point.new(3.0f32, 4.0f32)
+    let b = Point.new(1.0f32, 2.0f32)
+    assert(a + b == Point.new(4.0f32, 6.0f32))
+    assert(a - b == Point.new(2.0f32, 2.0f32))
+    assert(-b == Point.new(-1.0f32, -2.0f32))
+    let r1 = Bounds.new(0.0f32, 0.0f32, 100.0f32, 50.0f32)
+    let r2 = Bounds.new(25.0f32, 10.0f32, 100.0f32, 60.0f32)
+    let inter = r1.intersect(r2)
+    assert(inter == Bounds.new(25.0f32, 10.0f32, 75.0f32, 40.0f32))
+    assert(r1.contains(Point.new(0.0f32, 0.0f32)))
+    assert(not r1.contains(Point.new(100.0f32, 0.0f32)))
+    let inset = r1.inset(Edges.all(10.0f32))
+    assert(inset == Bounds.new(10.0f32, 10.0f32, 80.0f32, 30.0f32))
+}

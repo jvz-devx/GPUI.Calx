@@ -1,0 +1,75 @@
+/// Root facade module for the `gpx` core package (GPUI.Calx).
+import accessibility
+import actions
+import animation
+import app
+import assets
+import atlas
+import bitmap_font
+import color
+import element
+import entity
+import focus
+import geometry
+import grid
+import input
+import keymap
+import layout
+import linebreak
+import linebreak_data
+import path_builder
+import platform
+import scene
+import software_raster
+import style
+import surface
+import svg_raster
+import text_style
+import text_system
+import transformation
+import ui
+import view
+import window
+
+pub const GPX_VERSION: str = "0.1.0"
+pub const GPX_BASELINE_COMMIT: str = "30881097d08623ce5951654b5939bf374140d33f"
+
+pub fn version_summary() -> String {
+    return "GPUI.Calx {GPX_VERSION} (UCD {linebreak_data.UNICODE_VERSION}, baseline {GPX_BASELINE_COMMIT})"
+}
+
+@test
+fn test_gpx_package_smoke() {
+    let summary = version_summary()
+    assert(summary.starts_with("GPUI.Calx"))
+    let _p = geometry.Point.zero()
+    let _c = color.rgb(0x3b82f6u32)
+    let _m = transformation.TransformationMatrix.identity()
+    let _a = animation.Animation.from_ms(150i64)
+    let _l = grid.Length.px(12.0f32)
+    let _b = linebreak.opportunities_utf8("a b")
+    let _ts = text_style.TextStyle.default_style()
+    let _fm = text_system.FontMetrics()
+    let _st = style.Style.default_style()
+    let _at = atlas.SoftwareAtlas.new(64)
+    let _bf = bitmap_font.rasterize_bitmap_glyph(65u32, 8, 12)
+    let _pb = path_builder.PathBuilder.new(geometry.Point.zero())
+    let _sc = scene.Scene.new()
+    let _fb = software_raster.SoftwarePixels.new(4, 4, color.Rgba.black())
+    let _le = layout.LayoutEngine.new()
+    let _km = keymap.Keymap.new()
+    let _ar = actions.ActionRegistry.new()
+    let _dt = input.DispatchTree.new()
+    let _wf = focus.WindowFocus.new()
+    let _ax = accessibility.AccessibilityTree.new()
+    let _es = entity.EntityStore.new()
+    let _sf = surface.SurfaceSource.new(1u64)
+    let _sv = svg_raster.rasterize_svg_rgba(String("<svg/>").to_bytes(), 4, 4, color.Rgba.white())
+    let _ic = assets.ImageCache.new()
+    let _pl = platform.TimerQueue.new()
+    let _el = element.Element.div()
+    let _u = ui.col()
+    let _vcx = view.ViewCx.new()
+    let _wn = window.Window.new(1u64, platform.WindowOptions.default_options())
+    let _ap = app.App.new()
+}

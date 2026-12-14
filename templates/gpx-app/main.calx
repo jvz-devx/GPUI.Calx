@@ -1,0 +1,52 @@
+/// Starter GPUI.Calx application template with real DesktopApp launch and headless UI test.
+import gpx.element.{Element, UiCommand}
+import gpx.ui.{heading, hstack, label, vstack}
+import gpx.view.{View, ViewCx}
+import gpx_desktop.{DesktopApp}
+import gpx_kit.{Kit}
+import gpx_testing.{UiSession}
+
+pub struct StarterCounterApp {
+    pub count: i32 = 0
+}
+
+impl View for StarterCounterApp {
+    fn render(self, cx: mut ViewCx) -> Element {
+        let k = Kit.from_cx(cx)
+        return k.root(
+            vstack([
+                heading("GPUI.Calx Starter"),
+                label("Count: {self.count}").id("count"),
+                hstack([
+                    k.button("Increment").id("inc").primary().on_click("inc").el(),
+                    k.button("Reset").id("reset").secondary().on_click("reset").el(),
+                ]).gap_2(),
+            ]).id("root").size_full().center().gap_3().p_4()
+        )
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if cmd.is_action("inc") {
+            self.count += 1
+            cx.notify()
+        } else if cmd.is_action("reset") {
+            self.count = 0
+            cx.notify()
+        }
+    }
+}
+
+fn main() {
+    let res = DesktopApp.run(StarterCounterApp(), "GPUI.Calx Starter", 480.0, 320.0)
+    println("Rendered starter view on {res.backend} with {res.primitives} primitives ({res.frames_drawn} frames)")
+}
+
+@test
+fn test_starter_template_interactions() ! String {
+    var app = UiSession.mount(StarterCounterApp(), 480.0, 320.0, "Starter")
+    try app.expect_button("Increment")
+    try app.click_test_id("inc")
+    assert(app.view.count == 1)
+    try app.click_test_id("reset")
+    assert(app.view.count == 0)
+}

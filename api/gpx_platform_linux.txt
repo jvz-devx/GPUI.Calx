@@ -1,0 +1,24 @@
+# Public API snapshot for gpx_platform_linux
+
+## gpx_platform_linux.calx
+pub enum LinuxDisplayServer: u8
+pub fn choose_display_server(wayland_display: String, x11_display: String, override_backend: String = "") -> LinuxDisplayServer
+pub fn key_name_from_xkb_keysym(keysym: u32) -> String
+pub fn keystroke_from_xkb(keysym: u32, mod_mask: u32, text: String = "") -> Keystroke
+pub fn atspi_role_id(role: AccessibilityRole) -> u32
+pub fn atspi_word_bounds_at(text: String, offset: usize) -> (usize, usize)
+pub fn scrollbar_settings_from_gtk(overlay_scrolling: bool, warp_slider: bool) -> ScrollbarSettings
+pub fn build_linux_accesskit_summary(tree: AccessibilityTree) -> String
+pub fn linux_host_info() -> CrossHostInfo
+pub fn linux_clipboard_write(text: String) ! String
+pub fn linux_clipboard_read() -> String ! String
+pub struct LinuxTextSystem
+pub fn create() -> LinuxTextSystem
+pub fn font_face_count(self) -> u32
+pub fn list_font_families(self, max_count: u32 = 32u32) -> List<String>
+pub struct LinuxDesktopHost<V: View>
+pub fn open(
+pub fn open_with_cx(
+pub fn draw_wgpu_frame(mut self, clear: Rgba? = none) -> SoftwarePixels ! String
+pub fn accesskit_summary(self) -> String
+pub fn run_live_window(self: own LinuxDesktopHost<V>, title: String, max_frames: u32 = 0u32, visible: bool = true) -> CrossWindowRunSummary ! String

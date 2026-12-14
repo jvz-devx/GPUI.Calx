@@ -1,0 +1,111 @@
+/// App-produced pixel and GPU surfaces (ports SurfaceSource, SurfaceFrame, SurfaceHost).
+import geometry.{IntSize}
+import scene.{SurfaceId}
+
+pub enum SurfaceStatus: u8 {
+    Pending = 0
+    Presented = 1
+    Unsupported = 2
+    Disposed = 3
+}
+
+pub struct SurfaceFrame {
+    pub width: i32
+    pub height: i32
+    pub generation: u64
+    pub rgba_pixels: List<u8>
+}
+
+impl SurfaceFrame {
+    pub fn new(width: i32, height: i32, generation: u64) -> SurfaceFrame {
+        let n = usize.wrap(if width > 0 and height > 0 { width * height * 4 } else { 0 })
+        var px = List<u8>()
+        px.reserve(n)
+        for _i in 0usize..n {
+            px.push(0u8)
+        }
+        return SurfaceFrame { width, height, generation, rgba_pixels: px }
+    }
+}
+
+pub struct SurfaceSource {
+    pub id: SurfaceId
+    pub generation: u64 = 0u64
+    pub size: IntSize = IntSize()
+    pub status: SurfaceStatus = SurfaceStatus.Pending
+    pub latest_frame: SurfaceFrame? = none
+}
+
+impl SurfaceSource {
+    pub fn new(id_value: u64) -> SurfaceSource {
+        return SurfaceSource {
+            id: SurfaceId { value: id_value },
+            generation: 0u64,
+            size: IntSize.zero(),
+            status: SurfaceStatus.Pending,
+            latest_frame: none,
+        }
+    }
+
+    pub fn submit_rgba(mut self, width: i32, height: i32, pixels: own List<u8>) -> u64 {
+        assert(self.status != SurfaceStatus.Disposed, "cannot submit to a disposed SurfaceSource")
+        self.generation += 1u64
+        self.size = IntSize.new(width, height)
+        self.status = SurfaceStatus.Presented
+        self.latest_frame = some(SurfaceFrame {
+            width,
+            height,
+            generation: self.generation,
+            rgba_pixels: pixels,
+        })
+        return self.generation
+    }
+
+    pub fn dispose(mut self) {
+        self.status = SurfaceStatus.Disposed
+        self.latest_frame = none
+    }
+}
+
+pub struct SurfaceHost {
+    frames: Map<u64, SurfaceFrame>
+    pub upload_count: u64 = 0u64
+}
+
+impl SurfaceHost {
+    pub fn new() -> SurfaceHost {
+        return SurfaceHost { frames: Map<u64, SurfaceFrame>(), upload_count: 0u64 }
+    }
+
+    pub fn upload(mut self, id: SurfaceId, frame: own SurfaceFrame) {
+        self.frames.insert(id.value, frame)
+        self.upload_count += 1u64
+    }
+
+    pub fn remove(mut self, id: SurfaceId) {
+        _ = self.frames.remove(id.value)
+    }
+
+    pub fn contains(self, id: SurfaceId) -> bool {
+        return self.frames.contains(id.value)
+    }
+
+    pub fn surface_count(self) -> usize {
+        return self.frames.len()
+    }
+}
+
+@test
+fn test_surface_source_and_host() {
+    var src = SurfaceSource.new(7u64)
+    let px: List<u8> = [255u8, 0u8, 0u8, 255u8]
+    let gen = src.submit_rgba(1, 1, px)
+    assert(gen == 1u64)
+    assert(src.status == SurfaceStatus.Presented)
+    var host = SurfaceHost.new()
+    if let f = src.latest_frame {
+        host.upload(src.id, f.copy())
+    }
+    assert(host.surface_count() == 1)
+    assert(host.contains(src.id))
+}

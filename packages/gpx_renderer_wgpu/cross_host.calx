@@ -1,0 +1,694 @@
+/// Shared cross-platform desktop host, `cosmic-text` text engine, AccessKit tree serializer,
+/// and `winit` + `wgpu::Surface` live window runner used by Linux, Windows, and cross-platform macOS (`GPX_RENDERER=wgpu`).
+import std.fs as stdfs
+import gpx.accessibility.{AccessibilityAction, AccessibilityRole, AccessibilityTree}
+import gpx.app.{App}
+import gpx.color.{Rgba}
+import gpx.element.{UiCommand}
+import gpx.geometry.{Bounds, IntBounds, Point, Size}
+import gpx.input.{KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollWheelEvent}
+import gpx.keymap.{Keystroke, Modifiers}
+import gpx.platform.{WindowOptions}
+import gpx.software_raster.{SoftwarePixels}
+import gpx.style.{CursorStyle}
+import gpx.text_style.{Font, FontStyle, TextRun}
+import gpx.text_system.{FontId, FontMetrics, GlyphId, GlyphRasterParams, ShapedGlyph, ShapedLine, ShapedRun, TextSystem}
+import gpx.view.{View, ViewCx}
+import gpx_cross_native.{CrossAxNodeInput, CrossFrameResponse, CrossTextEngine, CrossWindowCallbacks, CrossWindowConfig, CrossWindowEvent, CrossWindowRunSummary, WgpuFrameInput, build_accesskit_tree_summary, run_cross_desktop_window}
+import gpx_renderer_wgpu.{WgpuBackendChoice, WgpuRenderer, pack_scene_for_wgpu}
+
+pub fn ax_role_key(role: AccessibilityRole) -> String {
+    return match role {
+        AccessibilityRole.Button => String("button"),
+        AccessibilityRole.Checkbox => String("checkbox"),
+        AccessibilityRole.Switch => String("switch"),
+        AccessibilityRole.Radio => String("radio"),
+        AccessibilityRole.TextInput => String("textbox"),
+        AccessibilityRole.TextArea => String("textarea"),
+        AccessibilityRole.StaticText => String("static_text"),
+        AccessibilityRole.Heading => String("heading"),
+        AccessibilityRole.Link => String("link"),
+        AccessibilityRole.List => String("list"),
+        AccessibilityRole.ListItem => String("listitem"),
+        AccessibilityRole.Tree => String("tree"),
+        AccessibilityRole.TreeItem => String("treeitem"),
+        AccessibilityRole.Table => String("table"),
+        AccessibilityRole.Row => String("row"),
+        AccessibilityRole.Cell => String("cell"),
+        AccessibilityRole.TabList => String("tablist"),
+        AccessibilityRole.Tab => String("tab"),
+        AccessibilityRole.Menu => String("menu"),
+        AccessibilityRole.MenuItem => String("menuitem"),
+        AccessibilityRole.Dialog => String("dialog"),
+        AccessibilityRole.AlertDialog => String("alertdialog"),
+        AccessibilityRole.Slider => String("slider"),
+        AccessibilityRole.ProgressBar => String("progressbar"),
+        AccessibilityRole.ComboBox => String("combobox"),
+        AccessibilityRole.Toolbar => String("toolbar"),
+        AccessibilityRole.Splitter => String("splitter"),
+        AccessibilityRole.Image => String("image"),
+        _ => String("group"),
+    }
+}
+
+pub fn build_cross_ax_nodes(tree: AccessibilityTree) -> (List<CrossAxNodeInput>, u64) {
+    var nodes = List<CrossAxNodeInput>()
+    nodes.reserve(tree.nodes.len())
+    for i in 0usize..tree.nodes.len() {
+        let checked_i8: i8 = if let c = tree.nodes[i].checked { if c { 1i8 } else { 0i8 } } else { -1i8 }
+        let has_num = tree.nodes[i].numeric_value != none
+        let num_val = tree.nodes[i].numeric_value ?? 0.0
+        nodes.push(CrossAxNodeInput {
+            id: u64(i) + 1u64,
+            parent_id: if tree.nodes[i].parent_index >= 0 { i64(tree.nodes[i].parent_index) + 1i64 } else { -1i64 },
+            role_name: ax_role_key(tree.nodes[i].role),
+            label: tree.nodes[i].label.copy(),
+            value: tree.nodes[i].value.copy(),
+            x: f64(tree.nodes[i].bounds.left()),
+            y: f64(tree.nodes[i].bounds.top()),
+            width: f64(tree.nodes[i].bounds.width()),
+            height: f64(tree.nodes[i].bounds.height()),
+            disabled: tree.nodes[i].disabled,
+            checked_state: checked_i8,
+            has_numeric: has_num,
+            numeric_value: num_val,
+        })
+    }
+    let focus_u64 = if tree.focused_index >= 0 { u64.wrap(tree.focused_index) + 1u64 } else { 0u64 }
+    return (nodes, focus_u64)
+}
+
+pub fn build_cross_accesskit_summary(tree: AccessibilityTree) -> String {
+    let (nodes, focus_u64) = build_cross_ax_nodes(tree)
+    return build_accesskit_tree_summary(nodes, focus_u64)
+}
+
+fn map_cursor_style_to_u8(c: CursorStyle) -> u8 {
+    return match c {
+        CursorStyle.IBeam => 1u8,
+        CursorStyle.IBeamCursorForVerticalLayout => 1u8,
+        CursorStyle.PointingHand => 2u8,
+        CursorStyle.Crosshair => 3u8,
+        CursorStyle.OpenHand => 4u8,
+        CursorStyle.ClosedHand => 4u8,
+        CursorStyle.ResizeLeftRight => 5u8,
+        CursorStyle.ResizeLeft => 5u8,
+        CursorStyle.ResizeRight => 5u8,
+        CursorStyle.ResizeColumn => 5u8,
+        CursorStyle.ResizeUpDown => 6u8,
+        CursorStyle.ResizeUp => 6u8,
+        CursorStyle.ResizeDown => 6u8,
+        CursorStyle.ResizeRow => 6u8,
+        CursorStyle.OperationNotAllowed => 7u8,
+        _ => 0u8,
+    }
+}
+
+/// Real cross-platform text system backed by `cosmic-text` + `swash` via `gpx_cross_native`.
+/// Uses unified 1-based Rust `fontdb::ID` indices across `resolve_font`, `font_metrics`, `glyph_for_char`,
+/// `advance`, `shape_line`, `raster_bounds`, and `rasterize_glyph`.
+pub struct CrossTextSystem {
+    engine: CrossTextEngine
+    font_specs_by_id: Map<u32, Font>
+    glyph_flags_by_key: Map<u64, u8>
+}
+
+impl CrossTextSystem {
+    pub fn create() -> CrossTextSystem {
+        let eng = CrossTextEngine.new()
+        var specs = Map<u32, Font>()
+        let def = Font.default_ui()
+        let def_id = eng.resolve_font(def.family.copy(), u16.wrap(i32.saturate(def.weight)), def.style == FontStyle.Italic)
+        specs.insert(def_id, def)
+        return CrossTextSystem {
+            engine: eng,
+            font_specs_by_id: specs,
+            glyph_flags_by_key: Map<u64, u8>(),
+        }
+    }
+
+    pub fn font_face_count(self) -> u32 {
+        return self.engine.font_face_count()
+    }
+
+    pub fn list_font_families(self, max_count: u32 = 32u32) -> List<String> {
+        return self.engine.list_font_families(max_count)
+    }
+
+    fn flag_key(font_id: u32, glyph_id: u32) -> u64 {
+        return (u64(font_id) << 32u64) | u64(glyph_id)
+    }
+}
+
+impl TextSystem for CrossTextSystem {
+    fn resolve_font(mut self, font: Font) -> FontId {
+        let is_italic = font.style == FontStyle.Italic or font.style == FontStyle.Oblique
+        let rid = self.engine.resolve_font(font.family.copy(), u16.wrap(i32.saturate(font.weight)), is_italic)
+        self.font_specs_by_id.insert(rid, font.copy())
+        return FontId { id: i32.wrap(rid) }
+    }
+
+    fn font_metrics(self, font_id: FontId) -> FontMetrics {
+        let rid = if font_id.id > 0 { u32.wrap(font_id.id) } else { 1u32 }
+        let m = self.engine.font_metrics(rid, 1000.0f32)
+        let upm = if m.units_per_em > 0u32 { f32.nearest(m.units_per_em) } else { 1000.0f32 }
+        let scale = upm / 1000.0f32
+        let asc = m.ascent * scale
+        let desc = -(m.descent * scale)
+        let gap = (m.line_height - m.ascent - m.descent).max(0.0f32) * scale
+        return FontMetrics {
+            units_per_em: upm,
+            ascent: asc,
+            descent: desc,
+            line_gap: gap,
+            underline_position: -(upm * 0.1f32),
+            underline_thickness: upm * 0.05f32,
+            cap_height: m.cap_height * scale,
+            x_height: m.x_height * scale,
+        }
+    }
+
+    fn glyph_for_char(self, font_id: FontId, ch: u32) -> GlyphId? {
+        let rid = if font_id.id > 0 { u32.wrap(font_id.id) } else { 1u32 }
+        let gid = self.engine.glyph_for_char(rid, ch)
+        if gid == 0u32 {
+            return none
+        }
+        return some(GlyphId { id: gid })
+    }
+
+    fn advance(self, font_id: FontId, glyph: GlyphId, font_size: f32) -> f32 {
+        let rid = if font_id.id > 0 { u32.wrap(font_id.id) } else { 1u32 }
+        return self.engine.glyph_advance(rid, glyph.id, font_size)
+    }
+
+    fn shape_line(mut self, text: String, font_size: f32, runs: List<TextRun>) -> ShapedLine {
+        var font = Font.default_ui()
+        if runs.len() > 0 {
+            font = runs[0].font.copy()
+        }
+        let is_italic = font.style == FontStyle.Italic or font.style == FontStyle.Oblique
+        let shaped = self.engine.shape_line(
+            text.copy(),
+            font.family.copy(),
+            font_size,
+            u16.wrap(i32.saturate(font.weight)),
+            is_italic,
+        )
+        var out_runs = List<ShapedRun>()
+        var cur_fid: i32 = -1
+        var cur_glyphs = List<ShapedGlyph>()
+        for g in shaped.glyphs {
+            let fid = i32.wrap(g.font_id)
+            if g.cache_key_flags != 0u8 {
+                self.glyph_flags_by_key.insert(CrossTextSystem.flag_key(g.font_id, g.glyph_id), g.cache_key_flags)
+            }
+            if cur_fid >= 0 and fid != cur_fid and cur_glyphs.len() > 0 {
+                out_runs.push(ShapedRun { font_id: FontId { id: cur_fid }, glyphs: cur_glyphs })
+                cur_glyphs = List<ShapedGlyph>()
+            }
+            cur_fid = fid
+            cur_glyphs.push(ShapedGlyph {
+                glyph: GlyphId { id: g.glyph_id },
+                position: Point.new(g.x, g.y),
+                index: usize(g.byte_index),
+                is_emoji: g.is_color,
+                advance: g.x_advance,
+            })
+        }
+        if cur_glyphs.len() > 0 {
+            out_runs.push(ShapedRun { font_id: FontId { id: if cur_fid >= 0 { cur_fid } else { 1 } }, glyphs: cur_glyphs })
+        }
+        return ShapedLine {
+            text: text.copy(),
+            width: shaped.width,
+            ascent: shaped.ascent,
+            descent: shaped.descent,
+            font_size,
+            doc_byte_offset: 0usize,
+            runs: out_runs,
+        }
+    }
+
+    fn raster_bounds(self, params: GlyphRasterParams) -> IntBounds {
+        let fid = if params.font_id.id > 0 { u32.wrap(params.font_id.id) } else { 1u32 }
+        let flags = self.glyph_flags_by_key.get(CrossTextSystem.flag_key(fid, params.glyph.id)) ?? 0u8
+        let b = self.engine.raster_bounds(fid, params.glyph.id, params.font_size * params.scale_factor, flags)
+        return IntBounds.new(b.left, -b.top, i32.wrap(b.width), i32.wrap(b.height))
+    }
+
+    fn rasterize_glyph(self, params: GlyphRasterParams, bounds: IntBounds) -> List<u8> {
+        let fid = if params.font_id.id > 0 { u32.wrap(params.font_id.id) } else { 1u32 }
+        let flags = self.glyph_flags_by_key.get(CrossTextSystem.flag_key(fid, params.glyph.id)) ?? 0u8
+        let bm = self.engine.rasterize_glyph(fid, params.glyph.id, params.font_size * params.scale_factor, flags)
+        let bpp: usize = if params.is_emoji { 4usize } else { 1usize }
+        let expected = if bounds.width > 0 and bounds.height > 0 { usize.wrap(bounds.width * bounds.height) * bpp } else { 0usize }
+        if params.is_emoji and not bm.is_color {
+            var rgba = List<u8>()
+            rgba.reserve(bm.pixels.len() * 4usize)
+            for a in bm.pixels {
+                rgba.push(255u8)
+                rgba.push(255u8)
+                rgba.push(255u8)
+                rgba.push(a)
+            }
+            while rgba.len() < expected { rgba.push(0u8) }
+            return rgba
+        }
+        if not params.is_emoji and bm.is_color {
+            var mono = List<u8>()
+            let count = bm.pixels.len() / 4usize
+            mono.reserve(count)
+            for i in 0usize..count {
+                mono.push(bm.pixels[i * 4usize + 3usize])
+            }
+            while mono.len() < expected { mono.push(0u8) }
+            return mono
+        }
+        var out = bm.pixels
+        while out.len() < expected { out.push(0u8) }
+        return out
+    }
+}
+
+fn load_native_asset(path: String) -> List<u8>? {
+    match stdfs.read(path) {
+        ok(bytes) => return some(bytes),
+        err(_) => return none,
+    }
+}
+
+/// Shared cross-platform desktop host: `gpx.window.Window` + `CrossTextSystem` (`cosmic-text`) +
+/// `WgpuRenderer` (`wgpu` GPU) + `accesskit_winit` + `winit` live OS window loop.
+pub struct CrossDesktopHost<V: View> {
+    pub app: App
+    pub view: V
+    pub cx: ViewCx
+    pub text_system: CrossTextSystem
+    pub renderer: WgpuRenderer
+    pub frames_drawn: u64
+    last_w: f32
+    last_h: f32
+    last_scale: f32
+}
+
+struct LiveHostSlot {
+    host_ptr: *u8
+    active: bool
+}
+
+struct CrossLiveWindowBridge<V: View> {
+    // Non-owning pointer to a Box-owned `LiveHostSlot` in `run_live_window`; `active` guards against re-entrant or double free.
+    slot_ptr: *u8
+    _phantom: *V
+}
+
+impl<V: View> CrossDesktopHost<V> {
+    pub fn open(
+        view: own V,
+        title: String,
+        width: f64 = 800.0,
+        height: f64 = 600.0,
+        dark: bool = true,
+        backend_choice: WgpuBackendChoice = WgpuBackendChoice.Auto,
+    ) -> CrossDesktopHost<V> {
+        return CrossDesktopHost.open_with_cx(view, ViewCx.new(dark), title, width, height, backend_choice)
+    }
+
+    pub fn open_with_cx(
+        view: own V,
+        cx: own ViewCx,
+        title: String,
+        width: f64 = 800.0,
+        height: f64 = 600.0,
+        backend_choice: WgpuBackendChoice = WgpuBackendChoice.Auto,
+    ) -> CrossDesktopHost<V> {
+        let renderer = WgpuRenderer.new(backend_choice)
+        return CrossDesktopHost.open_with_renderer(view, cx, renderer, title, width, height)
+    }
+
+    pub fn open_with_renderer(
+        view: own V,
+        cx: own ViewCx,
+        renderer: own WgpuRenderer,
+        title: String,
+        width: f64 = 800.0,
+        height: f64 = 600.0,
+    ) -> CrossDesktopHost<V> {
+        var app = App.new()
+        let wf = f32.nearest(width)
+        let hf = f32.nearest(height)
+        _ = app.open_window(WindowOptions { title: title.copy(), size: Size.new(wf, hf), bounds: some(Bounds.new(0.0f32, 0.0f32, wf, hf)), scale_factor: 1.0f32 })
+        app.windows[0].asset_loader = some(load_native_asset)
+        var r_mut = renderer
+        r_mut.resize(i32.saturate(width), i32.saturate(height))
+        return CrossDesktopHost {
+            app,
+            view,
+            cx,
+            text_system: CrossTextSystem.create(),
+            renderer: r_mut,
+            frames_drawn: 0u64,
+            last_w: wf,
+            last_h: hf,
+            last_scale: 1.0f32,
+        }
+    }
+
+    fn drain_cx_side_effects(mut self) {
+        for kb in self.cx.take_pending_key_bindings() {
+            match self.app.bind_key(kb.spec, kb.action, kb.context) {
+                ok => {},
+                err(_) => {},
+            }
+        }
+        for ps in self.cx.take_pending_surfaces() {
+            self.app.windows[0].register_surface_pixels(ps.surface_id, ps.width, ps.height, ps.pixels)
+        }
+    }
+
+    fn build_and_draw_scene(mut self) {
+        self.cx.states.begin_tracking()
+        let tree = self.view.render(mut self.cx)
+        self.cx.last_tracked_reads = self.cx.states.end_tracking()
+        self.drain_cx_side_effects()
+        self.cx.clear_dirty_after_render()
+        self.app.windows[0].draw(tree, mut self.text_system)
+        self.frames_drawn += 1u64
+    }
+
+    /// Draws the current view using `CrossTextSystem` and submits the full `Scene` to real GPU hardware via `WgpuRenderer`.
+    pub fn draw_wgpu_frame(mut self, clear: Rgba? = none) -> SoftwarePixels ! String {
+        self.build_and_draw_scene()
+        let w = i32.saturate(self.app.windows[0].size.width * self.app.windows[0].scale_factor)
+        let h = i32.saturate(self.app.windows[0].size.height * self.app.windows[0].scale_factor)
+        return try self.renderer.render_scene_offscreen(
+            self.app.windows[0].scene,
+            mut self.app.windows[0].atlas,
+            self.app.windows[0].surfaces,
+            w,
+            h,
+            clear,
+        )
+    }
+
+    /// Produces a real `accesskit::TreeUpdate` summary (guaranteed Window root) for the current accessibility tree.
+    pub fn accesskit_summary(self) -> String {
+        return build_cross_accesskit_summary(self.app.windows[0].ax_tree)
+    }
+
+    /// Computes live IME enable state and caret rectangle from the focused accessibility node.
+    fn compute_ime_rect(self) -> (bool, f32, f32, f32, f32) {
+        let fi = self.app.windows[0].ax_tree.focused_index
+        if fi < 0 or usize.wrap(fi) >= self.app.windows[0].ax_tree.nodes.len() {
+            return (false, 0.0f32, 0.0f32, 2.0f32, 18.0f32)
+        }
+        let ufi = usize.wrap(fi)
+        let role = self.app.windows[0].ax_tree.nodes[ufi].role
+        let is_text = role == AccessibilityRole.TextInput or role == AccessibilityRole.TextArea
+        if not is_text {
+            return (false, 0.0f32, 0.0f32, 2.0f32, 18.0f32)
+        }
+        let b = self.app.windows[0].ax_tree.nodes[ufi].bounds
+        let caret_x_off = self.app.windows[0].ax_tree.nodes[ufi].caret_x_offset
+        let cx = if caret_x_off >= 0.0f32 { b.left() + 8.0f32 + caret_x_off } else { b.left() + 8.0f32 }
+        let cy = b.top() + 4.0f32
+        let ch = if b.height() > 8.0f32 { b.height() - 8.0f32 } else { 18.0f32 }
+        return (true, cx, cy, 2.0f32, ch)
+    }
+
+    /// Opens a live native OS window (`winit` Wayland/X11/Win32/AppKit + `wgpu::Surface` + `accesskit_winit`).
+    pub fn run_live_window(self: own CrossDesktopHost<V>, title: String, max_frames: u32 = 0u32, visible: bool = true) -> CrossWindowRunSummary ! String {
+        let eng = self.renderer.share_engine() else {
+            fail "wgpu engine unavailable for live window"
+        }
+        let w = f64(self.app.windows[0].size.width)
+        let h = f64(self.app.windows[0].size.height)
+        let cfg = CrossWindowConfig {
+            title: title.copy(),
+            width: w,
+            height: h,
+            backend_choice: u8(self.renderer.backend),
+            max_frames,
+            visible,
+        }
+        var ok_summary: CrossWindowRunSummary? = none
+        var err_msg = String()
+        unsafe {
+            let state_ptr = Box(self).into_ptr().cast<u8>()
+            let slot_raw = Box(LiveHostSlot { host_ptr: state_ptr, active: true }).into_ptr().cast<u8>()
+            let bridge = CrossLiveWindowBridge<V> { slot_ptr: slot_raw, _phantom: state_ptr.cast<V>() }
+            match run_cross_desktop_window(eng, cfg, bridge) {
+                ok(summary) => { ok_summary = some(summary) },
+                err(e) => { err_msg = "live winit window failed: {e}" },
+            }
+            let reclaimed_slot = slot_raw.cast<LiveHostSlot>().to_box()
+            if reclaimed_slot.value.active and not reclaimed_slot.value.host_ptr.is_null() {
+                let _reclaimed_host = reclaimed_slot.value.host_ptr.cast<CrossDesktopHost<V>>().to_box()
+            }
+        }
+        if let summary = ok_summary {
+            return summary
+        }
+        fail err_msg
+    }
+}
+
+fn map_mouse_button(b: u8) -> MouseButton {
+    return if b == 1u8 { MouseButton.Right } else if b == 2u8 { MouseButton.Middle } else { MouseButton.Left }
+}
+
+fn map_opt_mouse_button(b: i8) -> MouseButton? {
+    if b < 0i8 {
+        return none
+    }
+    return some(map_mouse_button(u8.wrap(b)))
+}
+
+fn make_modifiers(ctrl: bool, alt: bool, shift: bool, meta: bool) -> Modifiers {
+    return Modifiers { control: ctrl, alt, shift, platform: meta, function: false }
+}
+
+impl<V: View> CrossDesktopHost<V> {
+    fn handle_winit_event(mut self, event: CrossWindowEvent) -> bool {
+        var cmds = List<UiCommand>()
+        var dirty = false
+        match event {
+            CrossWindowEvent.Resized { width, height, scale } => {
+                if width != self.last_w or height != self.last_h or scale != self.last_scale {
+                    self.app.windows[0].resize(width, height, scale)
+                    self.last_w = width
+                    self.last_h = height
+                    self.last_scale = scale
+                    dirty = true
+                }
+            },
+            CrossWindowEvent.ScaleChanged { scale } => {
+                if scale != self.last_scale {
+                    self.app.windows[0].resize(self.last_w, self.last_h, scale)
+                    self.last_scale = scale
+                    dirty = true
+                }
+            },
+            CrossWindowEvent.FocusChanged { focused } => {
+                self.app.windows[0].active = focused
+                self.app.windows[0].dirty = true
+                dirty = true
+            },
+            CrossWindowEvent.MouseMove { x, y, pressed_button, ctrl, alt, shift, meta } => {
+                let before_dirty = self.app.windows[0].dirty
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.MouseMove(MouseMoveEvent {
+                    position: Point.new(x, y),
+                    pressed_button: map_opt_mouse_button(pressed_button),
+                    modifiers: make_modifiers(ctrl, alt, shift, meta),
+                }), self.app.keymap)
+                dirty = cmds.len() > 0 or (not before_dirty and self.app.windows[0].dirty)
+            },
+            CrossWindowEvent.MouseDown { x, y, button, click_count, ctrl, alt, shift, meta } => {
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.MouseDown(MouseDownEvent {
+                    button: map_mouse_button(button),
+                    position: Point.new(x, y),
+                    modifiers: make_modifiers(ctrl, alt, shift, meta),
+                    click_count: i32(click_count),
+                    first_mouse: false,
+                }), self.app.keymap)
+                dirty = true
+            },
+            CrossWindowEvent.MouseUp { x, y, button, click_count, ctrl, alt, shift, meta } => {
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.MouseUp(MouseUpEvent {
+                    button: map_mouse_button(button),
+                    position: Point.new(x, y),
+                    modifiers: make_modifiers(ctrl, alt, shift, meta),
+                    click_count: i32(click_count),
+                }), self.app.keymap)
+                dirty = true
+            },
+            CrossWindowEvent.ScrollWheel { x, y, dx, dy, ctrl, alt, shift, meta } => {
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.ScrollWheel(ScrollWheelEvent {
+                    position: Point.new(x, y),
+                    delta: Point.new(dx, dy),
+                    precise: true,
+                    modifiers: make_modifiers(ctrl, alt, shift, meta),
+                }), self.app.keymap)
+                dirty = true
+            },
+            CrossWindowEvent.KeyDown { key, text, is_held, ctrl, alt, shift, meta } => {
+                let kc: String? = if text.len() > 0 { some(text.copy()) } else { none }
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.KeyDown(KeyDownEvent {
+                    keystroke: Keystroke {
+                        modifiers: make_modifiers(ctrl, alt, shift, meta),
+                        key: key.copy(),
+                        key_char: kc,
+                    },
+                    is_held,
+                }), self.app.keymap)
+                dirty = true
+            },
+            CrossWindowEvent.KeyUp { key, ctrl, alt, shift, meta } => {
+                cmds = self.app.windows[0].dispatch_input(PlatformInput.KeyUp(KeyUpEvent {
+                    keystroke: Keystroke {
+                        modifiers: make_modifiers(ctrl, alt, shift, meta),
+                        key: key.copy(),
+                        key_char: none,
+                    },
+                }), self.app.keymap)
+                dirty = cmds.len() > 0
+            },
+            CrossWindowEvent.ImeCommit { text } => {
+                let target = self.app.windows[0].focused_element_id.copy() ?? String()
+                cmds.push(UiCommand {
+                    kind: String("key_down"),
+                    target_id: target,
+                    action_name: String("ime_insert"),
+                    payload: text.copy(),
+                })
+                dirty = true
+            },
+            CrossWindowEvent.ImePreedit { text, cursor_start, cursor_end } => {
+                _ = cursor_start
+                _ = cursor_end
+                let target = self.app.windows[0].focused_element_id.copy() ?? String()
+                if text.len() > 0 {
+                    cmds.push(UiCommand {
+                        kind: String("ime_mark"),
+                        target_id: target,
+                        action_name: String("ime_mark"),
+                        payload: text.copy(),
+                    })
+                } else {
+                    cmds.push(UiCommand {
+                        kind: String("ime_unmark"),
+                        target_id: target,
+                        action_name: String("ime_unmark"),
+                        payload: String(),
+                    })
+                }
+                dirty = true
+            },
+            CrossWindowEvent.AxPress { node_id } => {
+                if node_id > 0u64 {
+                    let idx = usize.wrap(node_id - 1u64)
+                    if idx < self.app.windows[0].ax_tree.nodes.len() {
+                        let ax_id = self.app.windows[0].ax_tree.nodes[idx].id.copy()
+                        cmds = self.app.windows[0].dispatch_ax_action(ax_id, AccessibilityAction.Press)
+                        dirty = true
+                    }
+                }
+            },
+            CrossWindowEvent.CloseRequested => {},
+        }
+        for cmd in cmds {
+            self.view.update(cmd, mut self.cx)
+            dirty = true
+        }
+        if self.cx.dirty or self.cx.has_dirty_tracked_reads() {
+            self.app.windows[0].dirty = true
+            dirty = true
+        }
+        return dirty
+    }
+
+    fn build_winit_frame(mut self, width: u32, height: u32, scale: f32) -> CrossFrameResponse {
+        let sf = if scale > 0.0f32 { scale } else { 1.0f32 }
+        let lw = f32.nearest(width) / sf
+        let lh = f32.nearest(height) / sf
+        // Only resize when dimensions or scale actually changed so idle windows do not force dirty rebuilds.
+        if lw != self.last_w or lh != self.last_h or sf != self.last_scale {
+            self.app.windows[0].resize(lw, lh, sf)
+            self.last_w = lw
+            self.last_h = lh
+            self.last_scale = sf
+        }
+        self.build_and_draw_scene()
+        self.renderer.upload_atlas(mut self.app.windows[0].atlas)
+        self.renderer.upload_scene_surfaces(self.app.windows[0].scene, self.app.windows[0].surfaces)
+        let frame = pack_scene_for_wgpu(self.app.windows[0].scene, i32.wrap(width), i32.wrap(height), none)
+        let cursor_u8 = map_cursor_style_to_u8(self.app.windows[0].hovered_cursor)
+        let (ime_en, ix, iy, iw, ih) = self.compute_ime_rect()
+        let (ax_nodes, ax_focus) = build_cross_ax_nodes(self.app.windows[0].ax_tree)
+        let wants_redraw = self.app.windows[0].dirty or self.cx.dirty or self.cx.has_dirty_tracked_reads()
+        return CrossFrameResponse {
+            frame,
+            wants_redraw,
+            cursor_style: cursor_u8,
+            ime_enabled: ime_en,
+            ime_x: ix,
+            ime_y: iy,
+            ime_w: iw,
+            ime_h: ih,
+            ax_nodes,
+            ax_focus_id: ax_focus,
+        }
+    }
+}
+
+impl<V: View> CrossWindowCallbacks for CrossLiveWindowBridge<V> {
+    fn on_event(self, event: CrossWindowEvent) -> bool {
+        var result = false
+        unsafe {
+            var slot = self.slot_ptr.cast<LiveHostSlot>().to_box()
+            if slot.value.active and not slot.value.host_ptr.is_null() {
+                slot.value.active = false
+                var b = slot.value.host_ptr.cast<CrossDesktopHost<V>>().to_box()
+                result = b.value.handle_winit_event(event)
+                slot.value.host_ptr = b.into_ptr().cast<u8>()
+                slot.value.active = true
+            }
+            let _keep_slot = slot.into_ptr()
+        }
+        return result
+    }
+
+    fn render_frame(self, width: u32, height: u32, scale: f32) -> CrossFrameResponse {
+        unsafe {
+            var slot = self.slot_ptr.cast<LiveHostSlot>().to_box()
+            if not slot.value.active or slot.value.host_ptr.is_null() {
+                let _keep_slot = slot.into_ptr()
+                return CrossFrameResponse {
+                    frame: WgpuFrameInput {
+                        width: width.max(1u32),
+                        height: height.max(1u32),
+                        clear_r: 0.0f32, clear_g: 0.0f32, clear_b: 0.0f32, clear_a: 1.0f32,
+                        shadows: List<u8>(), quads: List<u8>(), underlines: List<u8>(),
+                        monos: List<u8>(), polys: List<u8>(), surfaces: List<u8>(),
+                        paths: List<u8>(), path_vertices: List<u8>(), insets: List<u8>(),
+                        batches: List(),
+                    },
+                    wants_redraw: false,
+                    cursor_style: 0u8,
+                    ime_enabled: false,
+                    ime_x: 0.0f32, ime_y: 0.0f32, ime_w: 2.0f32, ime_h: 18.0f32,
+                    ax_nodes: List(),
+                    ax_focus_id: 0u64,
+                }
+            }
+            slot.value.active = false
+            var b = slot.value.host_ptr.cast<CrossDesktopHost<V>>().to_box()
+            let resp = b.value.build_winit_frame(width, height, scale)
+            slot.value.host_ptr = b.into_ptr().cast<u8>()
+            slot.value.active = true
+            let _keep_slot = slot.into_ptr()
+            return resp
+        }
+    }
+}

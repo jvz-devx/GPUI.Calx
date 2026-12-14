@@ -1,0 +1,10 @@
+# Public API snapshot for gpx_desktop
+
+## gpx_desktop.calx
+pub struct DesktopRuntimeConfig
+pub fn detect_desktop_config(default_req: DesktopRendererRequest = DesktopRendererRequest.Auto) -> DesktopRuntimeConfig
+pub fn describe_runtime(cfg: DesktopRuntimeConfig) -> RendererInfo
+pub struct DesktopRunResult
+pub struct DesktopApp
+pub fn run<V: View>(
+pub fn run_with_cx<V: View>(

@@ -1,0 +1,22 @@
+[package]
+name = "gpx_platform_mac"
+version = "0.1.0"
+description = "macOS AppKit, Metal, CoreText, and NSAccessibility backend for GPUI.Calx"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }
+
+[c.macos]
+sources = ["../../native/src/gpx_calx_bridge.c"]
+include = ["../../native/include"]
+library_path = ["../../artifacts/native"]
+libraries = ["gpx_native"]
+frameworks = ["Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "Foundation", "ImageIO", "UniformTypeIdentifiers", "Carbon"]
+
+[c.linux]
+sources = ["../../native/src/gpx_calx_bridge_stub.c"]
+
+[c.windows]
+sources = ["../../native/src/gpx_calx_bridge_stub.c"]

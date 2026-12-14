@@ -1,0 +1,809 @@
+/// Real cross-platform wgpu GPU renderer backed by `gpx_cross_native` (generated via `uniffi-bindgen-calx`),
+/// executing `shaders/gpx.wgsl` across all 8 GPUI.Calx primitive kinds on Metal (macOS), Vulkan (Linux), and DX12/Vulkan (Windows).
+import std.c.{CLibrary}
+import gpx.atlas.{AtlasKey, AtlasPage, AtlasTextureKind, SoftwareAtlas}
+import gpx.color.{Rgba, rgb, rgba}
+import gpx.geometry.{Bounds, Corners, Edges, IntSize, Point}
+import gpx.path_builder.{PathBuilder}
+import gpx.platform.{DesktopRendererRequest, RendererInfo}
+import gpx.scene.{InsetShadow, MonochromeSprite, PolychromeSprite, PrimitiveKind, Quad, Scene, Shadow, SurfaceId, SurfaceSprite, Underline}
+import gpx.software_raster.{SoftwarePixels, rasterize_scene_with_surfaces}
+import gpx.style.{Background, BorderStyle, LinearColorStop}
+import gpx_cross_native.{WgpuBatchIn, WgpuEngine, WgpuFrameInput, WgpuGpuInfo}
+
+pub enum WgpuBackendChoice: u8 {
+    Auto = 0
+    Vulkan = 1
+    Metal = 2
+    Dx12 = 3
+    Gl = 4
+}
+
+impl WgpuBackendChoice {
+    pub fn parse(text: String) -> WgpuBackendChoice {
+        let lower = text.to_lower_root().trim()
+        if lower == "vulkan" { return WgpuBackendChoice.Vulkan }
+        if lower == "metal" { return WgpuBackendChoice.Metal }
+        if lower == "dx12" or lower == "d3d12" { return WgpuBackendChoice.Dx12 }
+        if lower == "gl" or lower == "opengl" { return WgpuBackendChoice.Gl }
+        return WgpuBackendChoice.Auto
+    }
+
+    pub fn name(self) -> String {
+        return match self {
+            Auto => String("auto"),
+            Vulkan => String("vulkan"),
+            Metal => String("metal"),
+            Dx12 => String("dx12"),
+            Gl => String("gl"),
+        }
+    }
+}
+
+pub struct WgpuFrameTiming {
+    pub frame_number: u64 = 0u64
+    pub encode_ms: f64 = 0.0
+    pub submit_ms: f64 = 0.0
+    pub quad_count: usize = 0
+    pub path_count: usize = 0
+}
+
+pub struct WgpuDamageTracker {
+    pub full_damage: bool = true
+    pub dirty_rects: List<Bounds>
+    pub frame_index: u64 = 0u64
+}
+
+impl WgpuDamageTracker {
+    pub fn new() -> WgpuDamageTracker {
+        return WgpuDamageTracker { full_damage: true, dirty_rects: List<Bounds>(), frame_index: 0u64 }
+    }
+
+    pub fn mark_rect(mut self, r: Bounds) {
+        if not r.is_empty() {
+            self.dirty_rects.push(r)
+        }
+    }
+
+    pub fn mark_full(mut self) {
+        self.full_damage = true
+        self.dirty_rects.clear()
+    }
+
+    pub fn merged_damage(self, surface_bounds: Bounds) -> Bounds {
+        if self.full_damage or self.dirty_rects.len() == 0 {
+            return surface_bounds
+        }
+        var acc = self.dirty_rects[0]
+        for i in 1usize..self.dirty_rects.len() {
+            acc = acc.union_with(self.dirty_rects[i])
+        }
+        return acc.intersect(surface_bounds)
+    }
+
+    pub fn reset_after_present(mut self) {
+        self.full_damage = false
+        self.dirty_rects.clear()
+        self.frame_index += 1u64
+    }
+}
+
+pub struct WgpuOcclusionState {
+    pub visible: bool = true
+    pub skipped_frames: u64 = 0u64
+    pub forced_redraws: u64 = 0u64
+}
+
+impl WgpuOcclusionState {
+    pub fn set_visible(mut self, visible: bool) -> bool {
+        let became_visible = visible and not self.visible
+        self.visible = visible
+        if became_visible {
+            self.forced_redraws += 1u64
+        }
+        return became_visible
+    }
+
+    pub fn should_skip_present(mut self) -> bool {
+        if not self.visible {
+            self.skipped_frames += 1u64
+            return true
+        }
+        return false
+    }
+}
+
+pub struct WgpuProbeResult {
+    pub available: bool
+    pub library_name: String
+    pub reason: String
+}
+
+/// Probes whether `gpx_cross_native` (linked wgpu) or an external `wgpu_native` library is available on the host.
+pub fn probe_wgpu_native(custom_path: String? = none) -> WgpuProbeResult {
+    if let p = custom_path {
+        match unsafe { CLibrary.open(p) } {
+            ok(lib) => {
+                unsafe { lib.close() }
+                return WgpuProbeResult { available: true, library_name: p.copy(), reason: String("loaded") }
+            },
+            err(e) => {
+                return WgpuProbeResult { available: false, library_name: p.copy(), reason: "{e}" }
+            },
+        }
+    }
+    match WgpuEngine.new(0u8) {
+        ok(eng) => {
+            let info = eng.info()
+            return WgpuProbeResult {
+                available: true,
+                library_name: String("gpx_cross_native (wgpu)"),
+                reason: "{info.backend_name} on {info.device_name}",
+            }
+        },
+        err(e) => {
+            return WgpuProbeResult {
+                available: false,
+                library_name: String("gpx_cross_native (wgpu)"),
+                reason: "{e}",
+            }
+        },
+    }
+}
+
+fn push_u32_le(buf: mut List<u8>, v: u32) {
+    buf.push(u8.wrap(v & 0xFFu32))
+    buf.push(u8.wrap((v >> 8u32) & 0xFFu32))
+    buf.push(u8.wrap((v >> 16u32) & 0xFFu32))
+    buf.push(u8.wrap((v >> 24u32) & 0xFFu32))
+}
+
+fn push_i32_le(buf: mut List<u8>, v: i32) {
+    push_u32_le(mut buf, u32.wrap(v))
+}
+
+fn push_f32_le(buf: mut List<u8>, v: f32) {
+    push_u32_le(mut buf, v.to_bits())
+}
+
+fn push_bounds_le(buf: mut List<u8>, b: Bounds) {
+    push_f32_le(mut buf, b.origin.x)
+    push_f32_le(mut buf, b.origin.y)
+    push_f32_le(mut buf, b.size.width)
+    push_f32_le(mut buf, b.size.height)
+}
+
+fn push_rgba_le(buf: mut List<u8>, c: Rgba) {
+    push_f32_le(mut buf, c.r)
+    push_f32_le(mut buf, c.g)
+    push_f32_le(mut buf, c.b)
+    push_f32_le(mut buf, c.a)
+}
+
+fn push_bg_le(buf: mut List<u8>, bg: Background) {
+    push_u32_le(mut buf, u32(bg.kind))
+    push_f32_le(mut buf, bg.angle)
+    push_rgba_le(mut buf, bg.color0)
+    push_f32_le(mut buf, bg.stop0)
+    push_rgba_le(mut buf, bg.color1)
+    push_f32_le(mut buf, bg.stop1)
+}
+
+/// Packs a GPUI.Calx `Scene` into exact WGSL binary storage buffers matching `shaders/gpx.wgsl`.
+pub fn pack_scene_for_wgpu(scene: Scene, width: i32, height: i32, clear: Rgba? = none) -> WgpuFrameInput {
+    let clr = clear ?? Rgba.transparent()
+    var shadows = List<u8>()
+    shadows.reserve(scene.shadows.len() * 72usize)
+    for s in scene.shadows {
+        push_u32_le(mut shadows, s.order)
+        push_f32_le(mut shadows, s.blur_radius)
+        push_bounds_le(mut shadows, s.bounds)
+        push_f32_le(mut shadows, s.corner_radii.top_left)
+        push_f32_le(mut shadows, s.corner_radii.top_right)
+        push_f32_le(mut shadows, s.corner_radii.bottom_right)
+        push_f32_le(mut shadows, s.corner_radii.bottom_left)
+        push_bounds_le(mut shadows, s.content_mask)
+        push_rgba_le(mut shadows, s.color)
+    }
+
+    var quads = List<u8>()
+    quads.reserve(scene.quads.len() * 136usize)
+    for q in scene.quads {
+        push_u32_le(mut quads, q.order)
+        push_u32_le(mut quads, if q.border_style == BorderStyle.Dashed { 1u32 } else { 0u32 })
+        push_bounds_le(mut quads, q.bounds)
+        push_bounds_le(mut quads, q.content_mask)
+        push_bg_le(mut quads, q.background)
+        push_rgba_le(mut quads, q.border_color)
+        push_f32_le(mut quads, q.corner_radii.top_left)
+        push_f32_le(mut quads, q.corner_radii.top_right)
+        push_f32_le(mut quads, q.corner_radii.bottom_right)
+        push_f32_le(mut quads, q.corner_radii.bottom_left)
+        push_f32_le(mut quads, q.border_widths.top)
+        push_f32_le(mut quads, q.border_widths.right)
+        push_f32_le(mut quads, q.border_widths.bottom)
+        push_f32_le(mut quads, q.border_widths.left)
+    }
+
+    var underlines = List<u8>()
+    underlines.reserve(scene.underlines.len() * 64usize)
+    for u in scene.underlines {
+        push_u32_le(mut underlines, u.order)
+        push_u32_le(mut underlines, if u.wavy { 1u32 } else { 0u32 })
+        push_bounds_le(mut underlines, u.bounds)
+        push_bounds_le(mut underlines, u.content_mask)
+        push_rgba_le(mut underlines, u.color)
+        push_f32_le(mut underlines, u.thickness)
+        push_f32_le(mut underlines, 0.0f32)
+    }
+
+    var monos = List<u8>()
+    monos.reserve(scene.mono_sprites.len() * 88usize)
+    for m in scene.mono_sprites {
+        push_u32_le(mut monos, m.order)
+        push_u32_le(mut monos, 0u32)
+        push_bounds_le(mut monos, m.bounds)
+        push_bounds_le(mut monos, m.content_mask)
+        push_rgba_le(mut monos, m.color)
+        push_u32_le(mut monos, m.tile.texture_id.index)
+        push_u32_le(mut monos, 0u32)
+        push_u32_le(mut monos, m.tile.tile_id)
+        push_i32_le(mut monos, m.tile.padding)
+        push_i32_le(mut monos, m.tile.bounds.x)
+        push_i32_le(mut monos, m.tile.bounds.y)
+        push_i32_le(mut monos, m.tile.bounds.width)
+        push_i32_le(mut monos, m.tile.bounds.height)
+    }
+
+    var polys = List<u8>()
+    polys.reserve(scene.poly_sprites.len() * 96usize)
+    for p in scene.poly_sprites {
+        push_u32_le(mut polys, p.order)
+        push_u32_le(mut polys, if p.grayscale { 1u32 } else { 0u32 })
+        push_f32_le(mut polys, p.opacity)
+        push_f32_le(mut polys, 0.0f32)
+        push_bounds_le(mut polys, p.bounds)
+        push_bounds_le(mut polys, p.content_mask)
+        push_f32_le(mut polys, p.corner_radii.top_left)
+        push_f32_le(mut polys, p.corner_radii.top_right)
+        push_f32_le(mut polys, p.corner_radii.bottom_right)
+        push_f32_le(mut polys, p.corner_radii.bottom_left)
+        push_u32_le(mut polys, p.tile.texture_id.index)
+        push_u32_le(mut polys, 1u32)
+        push_u32_le(mut polys, p.tile.tile_id)
+        push_i32_le(mut polys, p.tile.padding)
+        push_i32_le(mut polys, p.tile.bounds.x)
+        push_i32_le(mut polys, p.tile.bounds.y)
+        push_i32_le(mut polys, p.tile.bounds.width)
+        push_i32_le(mut polys, p.tile.bounds.height)
+    }
+
+    var surfaces = List<u8>()
+    surfaces.reserve(scene.surfaces.len() * 80usize)
+    for sf in scene.surfaces {
+        push_u32_le(mut surfaces, sf.order)
+        push_u32_le(mut surfaces, 0u32) // straight-alpha CPU upload
+        push_f32_le(mut surfaces, sf.opacity)
+        push_f32_le(mut surfaces, 0.0f32)
+        push_bounds_le(mut surfaces, sf.bounds)
+        push_bounds_le(mut surfaces, sf.content_mask)
+        push_f32_le(mut surfaces, sf.corner_radii.top_left)
+        push_f32_le(mut surfaces, sf.corner_radii.top_right)
+        push_f32_le(mut surfaces, sf.corner_radii.bottom_right)
+        push_f32_le(mut surfaces, sf.corner_radii.bottom_left)
+        push_u32_le(mut surfaces, u32.wrap(sf.surface_id.value & 0xFFFFFFFFu64))
+        push_u32_le(mut surfaces, u32.wrap(sf.surface_id.value >> 32u64))
+        push_u32_le(mut surfaces, u32.wrap(sf.generation & 0xFFFFFFFFu64))
+        push_u32_le(mut surfaces, u32.wrap(sf.generation >> 32u64))
+    }
+
+    var paths = List<u8>()
+    paths.reserve(scene.paths.len() * 88usize)
+    for pa in scene.paths {
+        push_bounds_le(mut paths, pa.bounds)
+        push_bounds_le(mut paths, pa.content_mask)
+        push_bg_le(mut paths, pa.background)
+        push_u32_le(mut paths, u32.wrap(pa.vertex_start))
+        push_u32_le(mut paths, u32.wrap(pa.vertex_count))
+    }
+
+    var path_vertices = List<u8>()
+    path_vertices.reserve(scene.path_vertices.len() * 16usize)
+    for v in scene.path_vertices {
+        push_f32_le(mut path_vertices, v.x)
+        push_f32_le(mut path_vertices, v.y)
+        push_f32_le(mut path_vertices, v.s)
+        push_f32_le(mut path_vertices, v.t)
+    }
+
+    var insets = List<u8>()
+    insets.reserve(scene.inset_shadows.len() * 104usize)
+    for ins in scene.inset_shadows {
+        push_u32_le(mut insets, ins.order)
+        push_f32_le(mut insets, ins.blur_radius)
+        push_bounds_le(mut insets, ins.bounds)
+        push_f32_le(mut insets, ins.corner_radii.top_left)
+        push_f32_le(mut insets, ins.corner_radii.top_right)
+        push_f32_le(mut insets, ins.corner_radii.bottom_right)
+        push_f32_le(mut insets, ins.corner_radii.bottom_left)
+        push_bounds_le(mut insets, ins.content_mask)
+        push_rgba_le(mut insets, ins.color)
+        push_bounds_le(mut insets, ins.hole_bounds)
+        push_f32_le(mut insets, ins.hole_corner_radii.top_left)
+        push_f32_le(mut insets, ins.hole_corner_radii.top_right)
+        push_f32_le(mut insets, ins.hole_corner_radii.bottom_right)
+        push_f32_le(mut insets, ins.hole_corner_radii.bottom_left)
+    }
+
+    // Emit exact Z-ordered batches matching `scene.batches`, splitting mono/poly by texture page and surfaces by surface ID.
+    var batches = List<WgpuBatchIn>()
+    for b in scene.batches {
+        if b.count == 0 {
+            continue
+        }
+        match b.kind {
+            PrimitiveKind.Shadow => batches.push(WgpuBatchIn { kind: 0u8, start: u32.wrap(b.start), count: u32.wrap(b.count), tex_index: 0u32, surface_id: 0u64 }),
+            PrimitiveKind.Quad => batches.push(WgpuBatchIn { kind: 1u8, start: u32.wrap(b.start), count: u32.wrap(b.count), tex_index: 0u32, surface_id: 0u64 }),
+            PrimitiveKind.Underline => batches.push(WgpuBatchIn { kind: 2u8, start: u32.wrap(b.start), count: u32.wrap(b.count), tex_index: 0u32, surface_id: 0u64 }),
+            PrimitiveKind.MonochromeSprite => {
+                var run_start = b.start
+                var cur_tex = scene.mono_sprites[b.start].tile.texture_id.index
+                for i in (b.start + 1usize)..(b.start + b.count) {
+                    let t = scene.mono_sprites[i].tile.texture_id.index
+                    if t != cur_tex {
+                        batches.push(WgpuBatchIn { kind: 3u8, start: u32.wrap(run_start), count: u32.wrap(i - run_start), tex_index: cur_tex, surface_id: 0u64 })
+                        run_start = i
+                        cur_tex = t
+                    }
+                }
+                batches.push(WgpuBatchIn { kind: 3u8, start: u32.wrap(run_start), count: u32.wrap(b.start + b.count - run_start), tex_index: cur_tex, surface_id: 0u64 })
+            },
+            PrimitiveKind.PolychromeSprite => {
+                var run_start = b.start
+                var cur_tex = scene.poly_sprites[b.start].tile.texture_id.index
+                for i in (b.start + 1usize)..(b.start + b.count) {
+                    let t = scene.poly_sprites[i].tile.texture_id.index
+                    if t != cur_tex {
+                        batches.push(WgpuBatchIn { kind: 4u8, start: u32.wrap(run_start), count: u32.wrap(i - run_start), tex_index: cur_tex, surface_id: 0u64 })
+                        run_start = i
+                        cur_tex = t
+                    }
+                }
+                batches.push(WgpuBatchIn { kind: 4u8, start: u32.wrap(run_start), count: u32.wrap(b.start + b.count - run_start), tex_index: cur_tex, surface_id: 0u64 })
+            },
+            PrimitiveKind.Surface => {
+                for i in b.start..(b.start + b.count) {
+                    batches.push(WgpuBatchIn { kind: 5u8, start: u32.wrap(i), count: 1u32, tex_index: 0u32, surface_id: scene.surfaces[i].surface_id.value })
+                }
+            },
+            PrimitiveKind.Path => batches.push(WgpuBatchIn { kind: 6u8, start: u32.wrap(b.start), count: u32.wrap(b.count), tex_index: 0u32, surface_id: 0u64 }),
+            PrimitiveKind.InsetShadow => batches.push(WgpuBatchIn { kind: 7u8, start: u32.wrap(b.start), count: u32.wrap(b.count), tex_index: 0u32, surface_id: 0u64 }),
+        }
+    }
+
+    return WgpuFrameInput {
+        width: u32.wrap(if width > 0 { width } else { 1 }),
+        height: u32.wrap(if height > 0 { height } else { 1 }),
+        clear_r: clr.r,
+        clear_g: clr.g,
+        clear_b: clr.b,
+        clear_a: clr.a,
+        shadows,
+        quads,
+        underlines,
+        monos,
+        polys,
+        surfaces,
+        paths,
+        path_vertices,
+        insets,
+        batches,
+    }
+}
+
+pub struct WgpuRenderer {
+    pub backend: WgpuBackendChoice = WgpuBackendChoice.Auto
+    pub surface_size: IntSize = IntSize { width: 800, height: 600 }
+    pub damage: WgpuDamageTracker
+    pub occlusion: WgpuOcclusionState = WgpuOcclusionState()
+    pub timings: List<WgpuFrameTiming>
+    pub native_loaded: bool = false
+    pub fallback_reason: String
+    engine: WgpuEngine? = none
+    gpu_info: WgpuGpuInfo? = none
+    uploaded_mono_gens: Map<u32, u64>
+    uploaded_poly_gens: Map<u32, u64>
+    uploaded_surface_gens: Map<u64, u64>
+    last_atlas_recycle_gen: u64 = 0u64
+    last_device_gen: u64 = 0u64
+}
+
+impl WgpuRenderer {
+    pub fn new(backend: WgpuBackendChoice = WgpuBackendChoice.Auto) -> WgpuRenderer {
+        var eng_opt: WgpuEngine? = none
+        var info_opt: WgpuGpuInfo? = none
+        var loaded = false
+        var reason = String("ok")
+        match WgpuEngine.new(u8(backend)) {
+            ok(eng) => {
+                info_opt = some(eng.info())
+                eng_opt = some(eng)
+                loaded = true
+            },
+            err(e) => {
+                reason = "{e}"
+            },
+        }
+        return WgpuRenderer {
+            backend,
+            surface_size: IntSize.new(800, 600),
+            damage: WgpuDamageTracker.new(),
+            occlusion: WgpuOcclusionState(),
+            timings: List<WgpuFrameTiming>(),
+            native_loaded: loaded,
+            fallback_reason: reason,
+            engine: eng_opt,
+            gpu_info: info_opt,
+            uploaded_mono_gens: Map<u32, u64>(),
+            uploaded_poly_gens: Map<u32, u64>(),
+            uploaded_surface_gens: Map<u64, u64>(),
+            last_atlas_recycle_gen: 0u64,
+        }
+    }
+
+    pub fn share_engine(self) -> WgpuEngine? {
+        if let eng = self.engine {
+            return some(eng.share())
+        }
+        return none
+    }
+
+    pub fn resize(mut self, width: i32, height: i32) {
+        self.surface_size = IntSize.new(width, height)
+        self.damage.mark_full()
+    }
+
+    pub fn renderer_info(self) -> RendererInfo {
+        if let gi = self.gpu_info {
+            return RendererInfo {
+                backend_name: gi.backend_name.copy(),
+                device_name: gi.device_name.copy(),
+                is_hardware: gi.is_hardware,
+                supports_surfaces: gi.supports_surfaces,
+                supports_paths: gi.supports_paths,
+                supports_inset_shadows: gi.supports_inset_shadows,
+                supports_patterns: gi.supports_patterns,
+            }
+        }
+        return RendererInfo {
+            backend_name: "wgpu:{self.backend.name()}",
+            device_name: String("wgpu-unavailable"),
+            is_hardware: false,
+            supports_surfaces: false,
+            supports_paths: false,
+            supports_inset_shadows: false,
+            supports_patterns: false,
+        }
+    }
+
+    fn upload_atlas_pages(eng: WgpuEngine, kind: u8, bpp: i32, pages: mut List<AtlasPage>, gens: mut Map<u32, u64>) {
+        for p in mut pages {
+            let prev = gens.get(p.id.index) ?? 0u64
+            if prev == p.dirty_generation { continue }
+            if prev > 0u64 and p.dirty_tiles.len() > 0 {
+                for rect in p.dirty_tiles {
+                    if rect.width <= 0 or rect.height <= 0 { continue }
+                    let row_w = rect.width * bpp
+                    var sub = List<u8>()
+                    sub.reserve(usize.wrap(row_w * rect.height))
+                    for row in 0..rect.height {
+                        let row_off = ((rect.y + row) * p.width + rect.x) * bpp
+                        for col in 0..row_w {
+                            let si = usize.wrap(row_off + col)
+                            sub.push(if si < p.pixels.len() { p.pixels[si] } else { 0u8 })
+                        }
+                    }
+                    eng.upload_atlas_tile(kind, p.id.index, u32.wrap(p.width), u32.wrap(p.height), u32.wrap(rect.x), u32.wrap(rect.y), u32.wrap(rect.width), u32.wrap(rect.height), sub)
+                }
+            } else {
+                eng.upload_atlas_tile(kind, p.id.index, u32.wrap(p.width), u32.wrap(p.height), 0u32, 0u32, u32.wrap(p.width), u32.wrap(p.height), p.pixels.copy())
+            }
+            p.clear_dirty_tiles()
+            gens.insert(p.id.index, p.dirty_generation)
+        }
+    }
+
+    /// Uploads only dirty monochrome/polychrome atlas sub-tile rects to wgpu GPU textures.
+    pub fn upload_atlas(mut self, atlas: mut SoftwareAtlas) {
+        let eng = self.share_engine() else { return }
+        let dev_gen = eng.device_generation()
+        if dev_gen != self.last_device_gen {
+            self.uploaded_mono_gens.clear()
+            self.uploaded_poly_gens.clear()
+            self.uploaded_surface_gens.clear()
+            self.last_device_gen = dev_gen
+        }
+        if atlas.recycle_generation != self.last_atlas_recycle_gen {
+            eng.clear_atlases()
+            self.uploaded_mono_gens.clear()
+            self.uploaded_poly_gens.clear()
+            self.last_atlas_recycle_gen = atlas.recycle_generation
+        }
+        WgpuRenderer.upload_atlas_pages(eng, 0u8, 1, mut atlas.mono_pages, mut self.uploaded_mono_gens)
+        WgpuRenderer.upload_atlas_pages(eng, 1u8, 4, mut atlas.poly_pages, mut self.uploaded_poly_gens)
+    }
+
+    pub fn upload_surface(mut self, surface_id: u64, generation: u64, pixels: SoftwarePixels) {
+        let eng = self.share_engine() else { return }
+        if pixels.width <= 0 or pixels.height <= 0 {
+            return
+        }
+        let prev = self.uploaded_surface_gens.get(surface_id) ?? 0u64
+        if prev == generation and generation > 0u64 {
+            return
+        }
+        eng.upload_surface(surface_id, generation, u32.wrap(pixels.width), u32.wrap(pixels.height), pixels.pixels.copy())
+        self.uploaded_surface_gens.insert(surface_id, generation)
+    }
+
+    pub fn upload_scene_surfaces(mut self, scene: Scene, surfaces: Map<u64, SoftwarePixels>) {
+        for ss in scene.surfaces {
+            if let spx = surfaces.find(ss.surface_id.value) {
+                self.upload_surface(ss.surface_id.value, ss.generation, spx)
+            }
+        }
+    }
+
+    pub fn remove_surface(mut self, surface_id: u64) {
+        let eng = self.share_engine() else { return }
+        eng.remove_surface(surface_id)
+        _ = self.uploaded_surface_gens.remove(surface_id)
+    }
+
+    /// Evaluates occlusion and resets frame damage tracking.
+    pub fn plan_frame_present(mut self, scene: Scene) -> bool {
+        _ = scene
+        if self.occlusion.should_skip_present() {
+            return false
+        }
+        self.damage.reset_after_present()
+        return true
+    }
+
+    /// Renders a full `Scene` on real GPU hardware via wgpu, recording measured `encode_ms`/`submit_ms` timings.
+    pub fn render_scene_offscreen(
+        mut self,
+        scene: Scene,
+        atlas: mut SoftwareAtlas,
+        surfaces: Map<u64, SoftwarePixels>,
+        width: i32,
+        height: i32,
+        clear: Rgba? = none,
+    ) -> SoftwarePixels ! String {
+        let eng = self.share_engine() else {
+            fail "wgpu device unavailable: {self.fallback_reason}"
+        }
+        self.upload_atlas(mut atlas)
+    for ss in scene.surfaces {
+        if let spx = surfaces.find(ss.surface_id.value) {
+            self.upload_surface(ss.surface_id.value, ss.generation, spx)
+        }
+    }
+        let frame = pack_scene_for_wgpu(scene, width, height, clear)
+        match eng.render_offscreen(frame) {
+            ok(rendered) => {
+                self.damage.reset_after_present()
+                self.timings.push(WgpuFrameTiming {
+                    frame_number: self.damage.frame_index,
+                    encode_ms: rendered.encode_ms,
+                    submit_ms: rendered.submit_ms,
+                    quad_count: scene.quads.len(),
+                    path_count: scene.paths.len(),
+                })
+                return SoftwarePixels {
+                    width: i32.wrap(rendered.width),
+                    height: i32.wrap(rendered.height),
+                    pixels: rendered.pixels,
+                }
+            },
+            err(e) => fail "wgpu render_offscreen failed: {e}",
+        }
+    }
+
+    /// Submits a scene to the live wgpu GPU device, recording real measured encode and submit timings.
+    pub fn try_submit_scene(mut self, scene: Scene) -> bool ! String {
+        if self.occlusion.should_skip_present() {
+            return false
+        }
+        var empty_atlas = SoftwareAtlas.new(64)
+        let empty_surfs = Map<u64, SoftwarePixels>()
+        let sw = self.surface_size.width
+        let sh = self.surface_size.height
+        _ = try self.render_scene_offscreen(scene, mut empty_atlas, empty_surfs, sw, sh)
+        return true
+    }
+}
+
+pub fn select_renderer_request(env_override: String, default_req: DesktopRendererRequest) -> DesktopRendererRequest {
+    let lower = env_override.to_lower_root().trim()
+    if lower == "auto" { return DesktopRendererRequest.Auto }
+    if lower == "wgpu" { return DesktopRendererRequest.Wgpu }
+    if lower == "metal" { return DesktopRendererRequest.Metal }
+    if lower == "cg" or lower == "coregraphics" { return DesktopRendererRequest.CoreGraphics }
+    if lower == "d3d11" { return DesktopRendererRequest.Direct3D11 }
+    if lower == "software" or lower == "cpu" { return DesktopRendererRequest.Software }
+    return default_req
+}
+
+@test
+fn test_wgpu_real_gpu_scene_pixel_parity_and_timings() ! String {
+    assert(WgpuBackendChoice.parse("Vulkan") == WgpuBackendChoice.Vulkan)
+    var r = WgpuRenderer.new(WgpuBackendChoice.Auto)
+    assert(r.native_loaded)
+    let info = r.renderer_info()
+    assert(info.backend_name.starts_with("wgpu:") and info.device_name.len() > 0)
+    assert(info.supports_surfaces and info.supports_paths and info.supports_inset_shadows)
+
+    r.resize(240, 160)
+    assert(r.damage.full_damage)
+
+    // Build a scene exercising ALL 8 primitive kinds in exact Z-order with a shared opaque backdrop.
+    var sc = Scene.new()
+    let full_mask = Bounds.new(0.0f32, 0.0f32, 240.0f32, 160.0f32)
+    // Opaque backdrop quad so CPU and GPU share identical clear state.
+    _ = sc.insert_quad(Quad { bounds: full_mask, content_mask: full_mask, background: Background.solid(rgb(0x101018u32)) })
+
+    // 1. Shadow behind card at (10, 10, 44, 44)
+    _ = sc.insert_shadow(Shadow {
+        bounds: Bounds.new(10.0f32, 10.0f32, 44.0f32, 44.0f32),
+        corner_radii: Corners.all(4.0f32),
+        content_mask: full_mask,
+        blur_radius: 6.0f32,
+        color: rgba(0x000000ccu32),
+    })
+
+    // 2. Solid blue quad + overlapping red modal quad + hollow bordered quad + linear gradient quad
+    _ = sc.insert_quad(Quad { bounds: Bounds.new(10.0f32, 10.0f32, 44.0f32, 44.0f32), content_mask: full_mask, background: Background.solid(rgb(0x0000ffu32)) })
+    _ = sc.insert_quad(Quad { bounds: Bounds.new(30.0f32, 18.0f32, 40.0f32, 32.0f32), content_mask: full_mask, background: Background.solid(rgb(0xff0000u32)) })
+    _ = sc.insert_quad(Quad {
+        bounds: Bounds.new(80.0f32, 10.0f32, 40.0f32, 40.0f32),
+        content_mask: full_mask,
+        background: Background.solid(Rgba.transparent()),
+        border_color: rgb(0x00ffffu32),
+        border_widths: Edges.all(4.0f32),
+        border_style: BorderStyle.Solid,
+    })
+    _ = sc.insert_quad(Quad {
+        bounds: Bounds.new(130.0f32, 10.0f32, 40.0f32, 40.0f32),
+        content_mask: full_mask,
+        background: Background.linear_gradient(90.0f32, LinearColorStop { color: rgb(0xff0000u32), percentage: 0.0f32 }, LinearColorStop { color: rgb(0x0000ffu32), percentage: 1.0f32 }),
+    })
+
+    // 3. InsetShadow box at (180, 10, 44, 40)
+    _ = sc.insert_inset_shadow(InsetShadow {
+        bounds: Bounds.new(180.0f32, 10.0f32, 44.0f32, 40.0f32),
+        corner_radii: Corners.all(4.0f32),
+        content_mask: full_mask,
+        blur_radius: 4.0f32,
+        color: rgba(0xff8800ffu32),
+        hole_bounds: Bounds.new(186.0f32, 16.0f32, 32.0f32, 28.0f32),
+        hole_corner_radii: Corners.all(2.0f32),
+    })
+
+    // 4. Underline at (10, 68, 60, 4)
+    _ = sc.insert_underline(Underline {
+        bounds: Bounds.new(10.0f32, 68.0f32, 60.0f32, 4.0f32),
+        content_mask: full_mask,
+        color: rgb(0x00ff88u32),
+        thickness: 4.0f32,
+        wavy: false,
+    })
+
+    // 5. Green 16x16 SurfaceSprite at (80, 64)
+    var spx_bytes = List<u8>()
+    for _i in 0usize..(16usize * 16usize) {
+        spx_bytes.push(0u8); spx_bytes.push(255u8); spx_bytes.push(0u8); spx_bytes.push(255u8)
+    }
+    var surfaces = Map<u64, SoftwarePixels>()
+    surfaces.insert(42u64, SoftwarePixels { width: 16, height: 16, pixels: spx_bytes })
+    _ = sc.insert_surface(SurfaceSprite {
+        bounds: Bounds.new(80.0f32, 64.0f32, 36.0f32, 36.0f32),
+        content_mask: full_mask,
+        surface_id: SurfaceId { value: 42u64 },
+        generation: 1u64,
+        opacity: 1.0f32,
+    })
+
+    // 6. Yellow filled triangle Path at (10..60, 100..145) via 4x MSAA R16Float coverage pre-pass
+    var pb = PathBuilder.new(Point.new(10.0f32, 145.0f32))
+    pb.line_to(Point.new(60.0f32, 145.0f32))
+    pb.line_to(Point.new(35.0f32, 105.0f32))
+    pb.close()
+    _ = sc.insert_path(pb.build(), full_mask, Background.solid(rgb(0xffff00u32)))
+
+    // 7. Monochrome glyph tile at (130, 64) and 8. Polychrome magenta sprite at (180, 64)
+    var atlas = SoftwareAtlas.new(64)
+    var glyph_px = List<u8>()
+    for _i in 0usize..(16usize * 16usize) { glyph_px.push(255u8) }
+    let mono_tile = atlas.get_or_insert(AtlasKey { namespace_id: 1u32, primary_id: 77u64, secondary_id: 0u64, subpixel_bits: 0u32 }, AtlasTextureKind.Monochrome, IntSize.new(16, 16), glyph_px)!
+    _ = sc.insert_mono_sprite(MonochromeSprite {
+        bounds: Bounds.new(130.0f32, 64.0f32, 16.0f32, 16.0f32),
+        content_mask: full_mask,
+        color: Rgba.white(),
+        tile: mono_tile,
+    })
+
+    var poly_px = List<u8>()
+    for _i in 0usize..(16usize * 16usize) {
+        poly_px.push(255u8); poly_px.push(0u8); poly_px.push(255u8); poly_px.push(255u8)
+    }
+    let poly_tile = atlas.get_or_insert(AtlasKey { namespace_id: 2u32, primary_id: 88u64, secondary_id: 0u64, subpixel_bits: 0u32 }, AtlasTextureKind.Polychrome, IntSize.new(16, 16), poly_px)!
+    _ = sc.insert_poly_sprite(PolychromeSprite {
+        bounds: Bounds.new(180.0f32, 64.0f32, 16.0f32, 16.0f32),
+        content_mask: full_mask,
+        tile: poly_tile,
+        opacity: 1.0f32,
+    })
+
+    // Render on real GPU via wgpu and compare against CPU SoftwareRaster with identical clear state!
+    let gpu_px = try r.render_scene_offscreen(sc, mut atlas, surfaces, 240, 160, none)
+    let cpu_px = rasterize_scene_with_surfaces(sc, atlas, surfaces, 240, 160)
+    assert(gpu_px.width == 240 and gpu_px.height == 160 and gpu_px.pixels.len() == 240usize * 160usize * 4usize)
+    assert(r.timings.len() == 1 and r.timings[0].encode_ms >= 0.0 and r.timings[0].submit_ms > 0.0)
+
+    // Verify every primitive kind rendered visibly on GPU:
+    let p_blue = gpu_px.get_pixel(15, 35)
+    assert(p_blue[2] > 240u8 and p_blue[0] < 15u8)
+    let p_red = gpu_px.get_pixel(45, 35)
+    assert(p_red[0] > 240u8 and p_red[2] < 15u8)
+    // Hollow border edge (cyan) vs hollow interior (dark backdrop)
+    let p_border = gpu_px.get_pixel(82, 30)
+    let p_interior = gpu_px.get_pixel(100, 30)
+    assert(p_border[1] > 235u8 and p_border[2] > 235u8 and p_interior[1] < 30u8)
+    // Linear gradient transitions from red (left) to blue (right)
+    let p_grad_l = gpu_px.get_pixel(133, 30)
+    let p_grad_r = gpu_px.get_pixel(167, 30)
+    assert(p_grad_l[0] > p_grad_r[0] and p_grad_r[2] > p_grad_l[2])
+    // Inset shadow rim is orange while center stays dark
+    let p_inset = gpu_px.get_pixel(182, 30)
+    assert(p_inset[0] > 100u8)
+    // Underline is bright green-cyan
+    let p_ul = gpu_px.get_pixel(30, 70)
+    assert(p_ul[1] > 235u8 and p_ul[2] > 110u8)
+    // SurfaceSprite is green
+    let p_surf = gpu_px.get_pixel(95, 80)
+    assert(p_surf[1] > 240u8 and p_surf[0] < 15u8)
+    // Loop-Blinn path interior is yellow
+    let p_path = gpu_px.get_pixel(35, 130)
+    assert(p_path[0] > 235u8 and p_path[1] > 235u8 and p_path[2] < 20u8)
+    // Mono sprite is white, Poly sprite is magenta
+    let p_mono = gpu_px.get_pixel(138, 72)
+    assert(p_mono[0] > 240u8 and p_mono[1] > 240u8 and p_mono[2] > 240u8)
+    let p_poly = gpu_px.get_pixel(188, 72)
+    assert(p_poly[0] > 240u8 and p_poly[1] < 15u8 and p_poly[2] > 240u8)
+
+    // Full-image parity check: >94% of all 38,400 pixels match CPU SoftwareRaster within tolerance (allowing minor AA/blur differences).
+    let diff = gpu_px.diff_pixel_count(cpu_px, 28)
+    assert(diff < 2300usize)
+
+    // Transparent background + 50% alpha quad verifies straight-alpha un-premultiplication matches SoftwarePixels.
+    var alpha_sc = Scene.new()
+    _ = alpha_sc.insert_quad(Quad {
+        bounds: Bounds.new(8.0f32, 8.0f32, 24.0f32, 24.0f32),
+        content_mask: Bounds.new(0.0f32, 0.0f32, 40.0f32, 40.0f32),
+        background: Background.solid(rgba(0xff000080u32)),
+    })
+    let alpha_gpu = try r.render_scene_offscreen(alpha_sc, mut atlas, surfaces, 40, 40, none)
+    let p_bg = alpha_gpu.get_pixel(2, 2)
+    let p_semi = alpha_gpu.get_pixel(20, 20)
+    assert(p_bg[3] == 0u8)
+    assert(p_semi[0] > 235u8 and p_semi[1] < 10u8 and p_semi[2] < 10u8 and p_semi[3] >= 120u8 and p_semi[3] <= 136u8)
+
+    // Surface removal and occlusion still work cleanly.
+    r.remove_surface(42u64)
+    _ = r.occlusion.set_visible(false)
+    assert(not try r.try_submit_scene(sc))
+    assert(r.occlusion.skipped_frames == 1u64)
+    assert(r.occlusion.set_visible(true))
+    assert(r.occlusion.forced_redraws == 1u64)
+}

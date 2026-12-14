@@ -1,0 +1,606 @@
+/// UAX #14 line breaking (Unicode 17.0.0): default rules LB2-LB31 over `linebreak_data`.
+import linebreak_data.{
+    BLOCK_MASK,
+    BLOCK_SHIFT,
+    DENSE_END,
+    EAST_ASIAN_BIT,
+    LB_BLOCKS,
+    LB_INDEX,
+    LineBreakClass,
+    PICTOGRAPHIC_BIT,
+    QU_PF,
+    QU_PI,
+    sparse_value,
+}
+
+pub const BREAK_NONE: u8 = 0u8
+pub const BREAK_ALLOWED: u8 = 1u8
+pub const BREAK_MANDATORY: u8 = 2u8
+
+const FLAG_INITIAL: u8 = 2u8
+const FLAG_FINAL: u8 = 4u8
+const FLAG_DOTTED_CIRCLE: u8 = 16u8
+const FLAG_ENDS_IN_ZWJ: u8 = 32u8
+
+fn lookup_cp(cp: u32) -> (LineBreakClass, u8) {
+    let v = if cp < 256u32 {
+        LB_BLOCKS[usize(cp)]
+    } else if cp < DENSE_END {
+        let block_off = usize(LB_INDEX[usize(cp >> BLOCK_SHIFT)])
+        LB_BLOCKS[block_off + usize(cp & BLOCK_MASK)]
+    } else {
+        sparse_value(cp)
+    }
+    var flags = v & (EAST_ASIAN_BIT | PICTOGRAPHIC_BIT)
+    let c = v & 0x3Fu8
+    if c == QU_PI {
+        return (LineBreakClass.QU, flags | FLAG_INITIAL)
+    }
+    if c == QU_PF {
+        return (LineBreakClass.QU, flags | FLAG_FINAL)
+    }
+    if cp == 0x25CCu32 {
+        flags = flags | FLAG_DOTTED_CIRCLE
+    }
+    return (LineBreakClass.try_from(c) ?? LineBreakClass.AL, flags)
+}
+
+pub fn class_of(cp: u32) -> LineBreakClass {
+    let (cls, _flags) = lookup_cp(cp)
+    return cls
+}
+
+fn is_hard_break(c: LineBreakClass) -> bool {
+    return c == LineBreakClass.BK or c == LineBreakClass.CR or c == LineBreakClass.LF or c == LineBreakClass.NL
+}
+
+fn is_al_or_hl(c: LineBreakClass?) -> bool {
+    if let v = c {
+        return v == LineBreakClass.AL or v == LineBreakClass.HL
+    }
+    return false
+}
+
+fn is_hangul(c: LineBreakClass) -> bool {
+    return c == LineBreakClass.JL or
+        c == LineBreakClass.JV or
+        c == LineBreakClass.JT or
+        c == LineBreakClass.H2 or
+        c == LineBreakClass.H3
+}
+
+fn cls_at(cls: List<u8>, idx: i32) -> LineBreakClass? {
+    if idx < 0 or usize.wrap(idx) >= cls.len() {
+        return none
+    }
+    return LineBreakClass.try_from(cls[usize.wrap(idx)])
+}
+
+fn has_flag(flags: List<u8>, idx: i32, bit: u8) -> bool {
+    if idx < 0 or usize.wrap(idx) >= flags.len() {
+        return false
+    }
+    return (flags[usize.wrap(idx)] & bit) != 0u8
+}
+
+fn skip_spaces_back(cls: List<u8>, start: i32) -> i32 {
+    var k = start
+    while k >= 0 and cls[usize.wrap(k)] == u8(LineBreakClass.SP) {
+        k -= 1
+    }
+    return k
+}
+
+fn skip_sy_is_back(cls: List<u8>, start: i32) -> i32 {
+    var k = start
+    while k >= 0 {
+        let c = cls[usize.wrap(k)]
+        if c == u8(LineBreakClass.SY) or c == u8(LineBreakClass.IS) {
+            k -= 1
+        } else {
+            break
+        }
+    }
+    return k
+}
+
+fn is_aksara(cls: List<u8>, flags: List<u8>, idx: i32) -> bool {
+    if idx < 0 or usize.wrap(idx) >= cls.len() {
+        return false
+    }
+    let c = cls[usize.wrap(idx)]
+    return c == u8(LineBreakClass.AK) or c == u8(LineBreakClass.AS) or (flags[usize.wrap(idx)] & FLAG_DOTTED_CIRCLE) != 0u8
+}
+
+fn break_before_unit(cls: List<u8>, flags: List<u8>, k: i32) -> u8 {
+    let a = LineBreakClass.try_from(cls[usize.wrap(k - 1)]) ?? LineBreakClass.AL
+    let b = LineBreakClass.try_from(cls[usize.wrap(k)]) ?? LineBreakClass.AL
+
+    // LB4, LB5
+    if a == LineBreakClass.BK {
+        return BREAK_MANDATORY
+    }
+    if a == LineBreakClass.CR {
+        return if b == LineBreakClass.LF { BREAK_NONE } else { BREAK_MANDATORY }
+    }
+    if a == LineBreakClass.LF or a == LineBreakClass.NL {
+        return BREAK_MANDATORY
+    }
+
+    // LB6, LB7
+    if is_hard_break(b) or b == LineBreakClass.SP or b == LineBreakClass.ZW {
+        return BREAK_NONE
+    }
+
+    // Fast path for the most common pair in Latin/ASCII text: (AL | NU) x (AL | NU) (LB23, LB25, LB28).
+    if (a == LineBreakClass.AL or a == LineBreakClass.NU) and (b == LineBreakClass.AL or b == LineBreakClass.NU) and not has_flag(flags, k - 1, FLAG_ENDS_IN_ZWJ) {
+        return BREAK_NONE
+    }
+
+    // LB8: ZW SP* ÷
+    let s = skip_spaces_back(cls, k - 1)
+    if s >= 0 and cls[usize.wrap(s)] == u8(LineBreakClass.ZW) {
+        return BREAK_ALLOWED
+    }
+
+    // LB8a: ZWJ ×
+    if has_flag(flags, k - 1, FLAG_ENDS_IN_ZWJ) {
+        return BREAK_NONE
+    }
+
+    // LB11: × WJ, WJ ×
+    if a == LineBreakClass.WJ or b == LineBreakClass.WJ {
+        return BREAK_NONE
+    }
+
+    // LB12, LB12a: GL ×; [^SP BA HY HH] × GL
+    if a == LineBreakClass.GL {
+        return BREAK_NONE
+    }
+    if b == LineBreakClass.GL and
+        a != LineBreakClass.SP and
+        a != LineBreakClass.BA and
+        a != LineBreakClass.HY and
+        a != LineBreakClass.HH {
+        return BREAK_NONE
+    }
+
+    // LB13: × CL, × CP, × EX, × SY
+    if b == LineBreakClass.CL or b == LineBreakClass.CP or b == LineBreakClass.EX or b == LineBreakClass.SY {
+        return BREAK_NONE
+    }
+
+    // LB14: OP SP* ×
+    if s >= 0 and cls[usize.wrap(s)] == u8(LineBreakClass.OP) {
+        return BREAK_NONE
+    }
+
+    // LB15a: (sot | BK | CR | LF | NL | OP | QU | GL | SP | ZW) [QU & Pi] SP* ×
+    if s >= 0 and cls[usize.wrap(s)] == u8(LineBreakClass.QU) and has_flag(flags, s, FLAG_INITIAL) {
+        let prev = cls_at(cls, s - 1)
+        let matched = match prev {
+            none => true,
+            some(p) => is_hard_break(p) or
+                p == LineBreakClass.OP or
+                p == LineBreakClass.QU or
+                p == LineBreakClass.GL or
+                p == LineBreakClass.SP or
+                p == LineBreakClass.ZW,
+        }
+        if matched {
+            return BREAK_NONE
+        }
+    }
+
+    // LB15b: × [QU & Pf] (SP | GL | WJ | CL | QU | CP | EX | IS | SY | BK | CR | LF | NL | ZW | eot)
+    if b == LineBreakClass.QU and has_flag(flags, k, FLAG_FINAL) {
+        let next = cls_at(cls, k + 1)
+        let matched = match next {
+            none => true,
+            some(nx) => nx == LineBreakClass.SP or
+                nx == LineBreakClass.GL or
+                nx == LineBreakClass.WJ or
+                nx == LineBreakClass.CL or
+                nx == LineBreakClass.QU or
+                nx == LineBreakClass.CP or
+                nx == LineBreakClass.EX or
+                nx == LineBreakClass.IS or
+                nx == LineBreakClass.SY or
+                is_hard_break(nx) or
+                nx == LineBreakClass.ZW,
+        }
+        if matched {
+            return BREAK_NONE
+        }
+    }
+
+    // LB15c, LB15d
+    if b == LineBreakClass.IS {
+        if a == LineBreakClass.SP and cls_at(cls, k + 1) == some(LineBreakClass.NU) {
+            return BREAK_ALLOWED
+        }
+        return BREAK_NONE
+    }
+
+    // LB16: (CL | CP) SP* × NS
+    if b == LineBreakClass.NS and s >= 0 {
+        let sc = cls[usize.wrap(s)]
+        if sc == u8(LineBreakClass.CL) or sc == u8(LineBreakClass.CP) {
+            return BREAK_NONE
+        }
+    }
+
+    // LB17: B2 SP* × B2
+    if b == LineBreakClass.B2 and s >= 0 and cls[usize.wrap(s)] == u8(LineBreakClass.B2) {
+        return BREAK_NONE
+    }
+
+    // LB18: SP ÷
+    if a == LineBreakClass.SP {
+        return BREAK_ALLOWED
+    }
+
+    // LB19: × [QU - Pi]; [QU - Pf] ×
+    if b == LineBreakClass.QU and not has_flag(flags, k, FLAG_INITIAL) {
+        return BREAK_NONE
+    }
+    if a == LineBreakClass.QU and not has_flag(flags, k - 1, FLAG_FINAL) {
+        return BREAK_NONE
+    }
+
+    // LB19a: quotation marks next to anything but East Asian characters
+    if b == LineBreakClass.QU and
+        (not has_flag(flags, k - 1, EAST_ASIAN_BIT) or not has_flag(flags, k + 1, EAST_ASIAN_BIT)) {
+        return BREAK_NONE
+    }
+    if a == LineBreakClass.QU and
+        (not has_flag(flags, k, EAST_ASIAN_BIT) or not has_flag(flags, k - 2, EAST_ASIAN_BIT)) {
+        return BREAK_NONE
+    }
+
+    // LB20: ÷ CB, CB ÷
+    if a == LineBreakClass.CB or b == LineBreakClass.CB {
+        return BREAK_ALLOWED
+    }
+
+    // LB20a: (sot | BK | CR | LF | NL | SP | ZW | CB | GL) (HY | HH) × (AL | HL)
+    if (a == LineBreakClass.HY or a == LineBreakClass.HH) and is_al_or_hl(some(b)) {
+        let prev2 = cls_at(cls, k - 2)
+        let matched = match prev2 {
+            none => true,
+            some(p) => is_hard_break(p) or
+                p == LineBreakClass.SP or
+                p == LineBreakClass.ZW or
+                p == LineBreakClass.CB or
+                p == LineBreakClass.GL,
+        }
+        if matched {
+            return BREAK_NONE
+        }
+    }
+
+    // LB21: × BA, × HH, × HY, × NS, BB ×
+    if b == LineBreakClass.BA or
+        b == LineBreakClass.HH or
+        b == LineBreakClass.HY or
+        b == LineBreakClass.NS or
+        a == LineBreakClass.BB {
+        return BREAK_NONE
+    }
+
+    // LB21a: HL (HY | HH) × [^HL]
+    if (a == LineBreakClass.HY or a == LineBreakClass.HH) and
+        cls_at(cls, k - 2) == some(LineBreakClass.HL) and
+        b != LineBreakClass.HL {
+        return BREAK_NONE
+    }
+
+    // LB21b: SY × HL
+    if a == LineBreakClass.SY and b == LineBreakClass.HL {
+        return BREAK_NONE
+    }
+
+    // LB22: × IN
+    if b == LineBreakClass.IN {
+        return BREAK_NONE
+    }
+
+    // LB23: (AL | HL) × NU, NU × (AL | HL)
+    if (is_al_or_hl(some(a)) and b == LineBreakClass.NU) or (a == LineBreakClass.NU and is_al_or_hl(some(b))) {
+        return BREAK_NONE
+    }
+
+    // LB23a: PR × (ID | EB | EM), (ID | EB | EM) × PO
+    if a == LineBreakClass.PR and
+        (b == LineBreakClass.ID or b == LineBreakClass.EB or b == LineBreakClass.EM) {
+        return BREAK_NONE
+    }
+    if (a == LineBreakClass.ID or a == LineBreakClass.EB or a == LineBreakClass.EM) and b == LineBreakClass.PO {
+        return BREAK_NONE
+    }
+
+    // LB24: (PR | PO) × (AL | HL), (AL | HL) × (PR | PO)
+    if ((a == LineBreakClass.PR or a == LineBreakClass.PO) and is_al_or_hl(some(b))) or
+        (is_al_or_hl(some(a)) and (b == LineBreakClass.PR or b == LineBreakClass.PO)) {
+        return BREAK_NONE
+    }
+
+    // LB25: numbers with prefixes, suffixes and punctuation
+    if b == LineBreakClass.PO or b == LineBreakClass.PR {
+        let before = if a == LineBreakClass.CL or a == LineBreakClass.CP {
+            skip_sy_is_back(cls, k - 2)
+        } else {
+            skip_sy_is_back(cls, k - 1)
+        }
+        if before >= 0 and cls[usize.wrap(before)] == u8(LineBreakClass.NU) {
+            return BREAK_NONE
+        }
+    }
+    if a == LineBreakClass.PO or a == LineBreakClass.PR {
+        if b == LineBreakClass.NU {
+            return BREAK_NONE
+        }
+        if b == LineBreakClass.OP {
+            let n1 = cls_at(cls, k + 1)
+            let n2 = cls_at(cls, k + 2)
+            if n1 == some(LineBreakClass.NU) or (n1 == some(LineBreakClass.IS) and n2 == some(LineBreakClass.NU)) {
+                return BREAK_NONE
+            }
+        }
+    }
+    if b == LineBreakClass.NU {
+        if a == LineBreakClass.HY or a == LineBreakClass.IS {
+            return BREAK_NONE
+        }
+        let before = skip_sy_is_back(cls, k - 1)
+        if before >= 0 and cls[usize.wrap(before)] == u8(LineBreakClass.NU) {
+            return BREAK_NONE
+        }
+    }
+
+    // LB26: Korean syllable blocks
+    if a == LineBreakClass.JL and
+        (b == LineBreakClass.JL or b == LineBreakClass.JV or b == LineBreakClass.H2 or b == LineBreakClass.H3) {
+        return BREAK_NONE
+    }
+    if (a == LineBreakClass.JV or a == LineBreakClass.H2) and
+        (b == LineBreakClass.JV or b == LineBreakClass.JT) {
+        return BREAK_NONE
+    }
+    if (a == LineBreakClass.JT or a == LineBreakClass.H3) and b == LineBreakClass.JT {
+        return BREAK_NONE
+    }
+
+    // LB27: Korean syllable blocks with prefixes/postfixes
+    if (is_hangul(a) and b == LineBreakClass.PO) or (a == LineBreakClass.PR and is_hangul(b)) {
+        return BREAK_NONE
+    }
+
+    // LB28: (AL | HL) × (AL | HL)
+    if is_al_or_hl(some(a)) and is_al_or_hl(some(b)) {
+        return BREAK_NONE
+    }
+
+    // LB28a: Brahmic orthographic syllables
+    if a == LineBreakClass.AP and is_aksara(cls, flags, k) {
+        return BREAK_NONE
+    }
+    if is_aksara(cls, flags, k - 1) and (b == LineBreakClass.VF or b == LineBreakClass.VI) {
+        return BREAK_NONE
+    }
+    if a == LineBreakClass.VI and
+        is_aksara(cls, flags, k - 2) and
+        (b == LineBreakClass.AK or has_flag(flags, k, FLAG_DOTTED_CIRCLE)) {
+        return BREAK_NONE
+    }
+    if is_aksara(cls, flags, k - 1) and is_aksara(cls, flags, k) and cls_at(cls, k + 1) == some(LineBreakClass.VF) {
+        return BREAK_NONE
+    }
+
+    // LB29: IS × (AL | HL)
+    if a == LineBreakClass.IS and is_al_or_hl(some(b)) {
+        return BREAK_NONE
+    }
+
+    // LB30: (AL | HL | NU) × [OP - EA], [CP - EA] × (AL | HL | NU)
+    if (a == LineBreakClass.AL or a == LineBreakClass.HL or a == LineBreakClass.NU) and
+        b == LineBreakClass.OP and
+        not has_flag(flags, k, EAST_ASIAN_BIT) {
+        return BREAK_NONE
+    }
+    if a == LineBreakClass.CP and
+        not has_flag(flags, k - 1, EAST_ASIAN_BIT) and
+        (b == LineBreakClass.AL or b == LineBreakClass.HL or b == LineBreakClass.NU) {
+        return BREAK_NONE
+    }
+
+    // LB30a: regional indicators pair up
+    if a == LineBreakClass.RI and b == LineBreakClass.RI {
+        var run = 0
+        var j = k - 1
+        while j >= 0 and cls[usize.wrap(j)] == u8(LineBreakClass.RI) {
+            run += 1
+            j -= 1
+        }
+        return if run % 2 == 1 { BREAK_NONE } else { BREAK_ALLOWED }
+    }
+
+    // LB30b: EB × EM, [Extended_Pictographic & Cn] × EM
+    if b == LineBreakClass.EM and (a == LineBreakClass.EB or has_flag(flags, k - 1, PICTOGRAPHIC_BIT)) {
+        return BREAK_NONE
+    }
+
+    // LB31: break everywhere else
+    return BREAK_ALLOWED
+}
+
+/// Computes break opportunities before each code point index in `cps`.
+pub fn opportunities_codepoints(cps: List<u32>) -> List<u8> {
+    let n_cp = cps.len()
+    var breaks = List<u8>()
+    breaks.reserve(n_cp)
+    unsafe {
+        breaks.set_len(n_cp)
+        let bp = breaks.as_mut_ptr()
+        for i in 0usize..n_cp { bp.add(i).write(BREAK_NONE) }
+    }
+    if n_cp < 2 {
+        return breaks
+    }
+    var cls = List<u8>()
+    var flags = List<u8>()
+    var at = List<usize>()
+    cls.reserve(n_cp)
+    flags.reserve(n_cp)
+    at.reserve(n_cp)
+    for i in 0usize..n_cp {
+        let (c_raw, f_raw) = lookup_cp(cps[i])
+        var c = c_raw
+        var f = f_raw
+        let n = cls.len()
+        if (c == LineBreakClass.CM or c == LineBreakClass.ZWJ) and n > 0 {
+            let prev_c = LineBreakClass.try_from(cls[n - 1]) ?? LineBreakClass.AL
+            if not is_hard_break(prev_c) and prev_c != LineBreakClass.SP and prev_c != LineBreakClass.ZW {
+                if c == LineBreakClass.ZWJ {
+                    flags[n - 1] = flags[n - 1] | FLAG_ENDS_IN_ZWJ
+                } else {
+                    flags[n - 1] = flags[n - 1] & (0xFFu8 ^ FLAG_ENDS_IN_ZWJ)
+                }
+                continue
+            }
+        }
+        if c == LineBreakClass.ZWJ {
+            f = f | FLAG_ENDS_IN_ZWJ
+        }
+        if c == LineBreakClass.CM or c == LineBreakClass.ZWJ {
+            c = LineBreakClass.AL
+        }
+        cls.push(u8(c))
+        flags.push(f)
+        at.push(i)
+    }
+    for k in 1usize..cls.len() {
+        breaks[at[k]] = break_before_unit(cls, flags, i32.wrap(k))
+    }
+    return breaks
+}
+
+/// Computes break opportunities indexed by UTF-8 byte offset in `text`.
+pub fn opportunities_utf8(text: String) -> List<u8> {
+    let total_bytes = text.len()
+    var out = List<u8>()
+    if total_bytes == 0usize {
+        return out
+    }
+    out.reserve(total_bytes)
+    unsafe {
+        out.set_len(total_bytes)
+        let op = out.as_mut_ptr()
+        for i in 0usize..total_bytes { op.add(i).write(BREAK_NONE) }
+    }
+    if total_bytes < 2usize {
+        return out
+    }
+    // Fast pure-ASCII path: avoids UTF-8 rune decoding and 4 intermediate Lists (no CM/ZWJ/QU_PI/QU_PF exist in ASCII).
+    var is_ascii = true
+    for i in 0usize..total_bytes {
+        if text.byte_at(i) >= 0x80u8 {
+            is_ascii = false
+            break
+        }
+    }
+    if is_ascii {
+        var cls = List<u8>()
+        var flags = List<u8>()
+        var tables_ready = false
+        let al = u8(LineBreakClass.AL)
+        let nu = u8(LineBreakClass.NU)
+        let sp = u8(LineBreakClass.SP)
+        let lf = u8(LineBreakClass.LF)
+        let cr = u8(LineBreakClass.CR)
+        let bk = u8(LineBreakClass.BK)
+        let cl = u8(LineBreakClass.CL)
+        let cp_cls = u8(LineBreakClass.CP)
+        let ex = u8(LineBreakClass.EX)
+        let is_cls = u8(LineBreakClass.IS)
+        let sy = u8(LineBreakClass.SY)
+        let ba = u8(LineBreakClass.BA)
+        var prev_u8 = LB_BLOCKS[usize(text.byte_at(0usize))] & 0x3Fu8
+        var prev_non_sp = if prev_u8 == sp { 255u8 } else { prev_u8 }
+        for k in 1usize..total_bytes {
+            let b_u8 = LB_BLOCKS[usize(text.byte_at(k))] & 0x3Fu8
+            let a_u8 = prev_u8
+            prev_u8 = b_u8
+            if (a_u8 == al or a_u8 == nu) and (b_u8 == al or b_u8 == nu) {
+                prev_non_sp = b_u8
+                continue
+            }
+            if b_u8 == sp and a_u8 != lf and a_u8 != cr and a_u8 != bk {
+                continue
+            }
+            if a_u8 == lf {
+                out[k] = BREAK_MANDATORY
+                if b_u8 != sp { prev_non_sp = b_u8 }
+                continue
+            }
+            if a_u8 == sp and (b_u8 == al or b_u8 == nu) and
+                (prev_non_sp == al or prev_non_sp == nu or prev_non_sp == cl or prev_non_sp == cp_cls or prev_non_sp == ex or prev_non_sp == is_cls or prev_non_sp == sy or prev_non_sp == ba) {
+                out[k] = BREAK_ALLOWED
+                prev_non_sp = b_u8
+                continue
+            }
+            if b_u8 != sp { prev_non_sp = b_u8 }
+            if not tables_ready {
+                cls.reserve(total_bytes)
+                flags.reserve(total_bytes)
+                unsafe {
+                    cls.set_len(total_bytes)
+                    flags.set_len(total_bytes)
+                    let cptr = cls.as_mut_ptr()
+                    let fptr = flags.as_mut_ptr()
+                    for i in 0usize..total_bytes {
+                        let v = LB_BLOCKS[usize(text.byte_at(i))]
+                        cptr.add(i).write(v & 0x3Fu8)
+                        fptr.add(i).write(v & (EAST_ASIAN_BIT | PICTOGRAPHIC_BIT))
+                    }
+                }
+                tables_ready = true
+            }
+            out[k] = break_before_unit(cls, flags, i32.wrap(k))
+        }
+        return out
+    }
+
+    var cps = List<u32>()
+    var offsets = List<usize>()
+    cps.reserve(total_bytes)
+    offsets.reserve(total_bytes)
+    var byte_idx: usize = 0
+    for r in text.runes() {
+        let cp = u32(r)
+        cps.push(cp)
+        offsets.push(byte_idx)
+        if cp < 0x80u32 {
+            byte_idx += 1
+        } else if cp < 0x800u32 {
+            byte_idx += 2
+        } else if cp < 0x10000u32 {
+            byte_idx += 3
+        } else {
+            byte_idx += 4
+        }
+    }
+    let cp_breaks = opportunities_codepoints(cps)
+    for i in 0usize..cp_breaks.len() {
+        out[offsets[i]] = cp_breaks[i]
+    }
+    return out
+}
+
+@test
+fn test_linebreak_basic() {
+    let b = opportunities_utf8("hello world\nnext")
+    assert(b[0] == BREAK_NONE)
+    assert(b[6] == BREAK_ALLOWED)
+    assert(b[12] == BREAK_MANDATORY)
+}

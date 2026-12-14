@@ -1,0 +1,478 @@
+/// Text shaping, font metrics, line wrapping, truncation, and TextSystem interface.
+import geometry.{IntBounds, Point, Size, max_f32}
+import text_style.{Font, TextOverflow, TextRun}
+import linebreak.{BREAK_ALLOWED, BREAK_MANDATORY, opportunities_utf8}
+
+pub struct FontId {
+    pub id: i32 = 0
+}
+
+pub struct GlyphId {
+    pub id: u32 = 0u32
+}
+
+pub struct FontMetrics {
+    pub units_per_em: f32 = 1000.0f32
+    pub ascent: f32 = 800.0f32
+    pub descent: f32 = -200.0f32
+    pub line_gap: f32 = 0.0f32
+    pub underline_position: f32 = -100.0f32
+    pub underline_thickness: f32 = 50.0f32
+    pub cap_height: f32 = 700.0f32
+    pub x_height: f32 = 500.0f32
+}
+
+impl FontMetrics {
+    pub fn ascent_px(self, font_size: f32) -> f32 {
+        return (self.ascent / self.units_per_em) * font_size
+    }
+
+    pub fn descent_px(self, font_size: f32) -> f32 {
+        return (self.descent.abs() / self.units_per_em) * font_size
+    }
+
+    pub fn line_height_px(self, font_size: f32) -> f32 {
+        return ((self.ascent + self.descent.abs() + self.line_gap) / self.units_per_em) * font_size
+    }
+}
+
+pub struct ShapedGlyph {
+    pub glyph: GlyphId
+    pub position: Point
+    pub index: usize
+    pub is_emoji: bool = false
+    pub advance: f32 = 0.0f32
+}
+
+pub struct ShapedRun {
+    pub font_id: FontId
+    pub glyphs: List<ShapedGlyph>
+}
+
+pub struct ShapedLine {
+    pub text: String
+    pub width: f32 = 0.0f32
+    pub ascent: f32 = 0.0f32
+    pub descent: f32 = 0.0f32
+    pub font_size: f32 = 14.0f32
+    pub doc_byte_offset: usize = 0usize
+    pub runs: List<ShapedRun>
+}
+
+impl ShapedLine {
+    pub fn line_height(self) -> f32 {
+        return self.ascent + self.descent
+    }
+
+    /// X coordinate for a byte offset in the line.
+    pub fn x_for_index(self, byte_index: usize) -> f32 {
+        if byte_index == 0 {
+            return 0.0f32
+        }
+        var last_x = 0.0f32
+        for run in self.runs {
+            for g in run.glyphs {
+                if g.index >= byte_index {
+                    return g.position.x
+                }
+                last_x = g.position.x + g.advance
+            }
+        }
+        return max_f32(last_x, self.width)
+    }
+
+    /// Nearest byte offset for an x coordinate along the line.
+    pub fn closest_index_for_x(self, x: f32) -> usize {
+        if x <= 0.0f32 {
+            return 0usize
+        }
+        var best_idx: usize = self.text.len()
+        var best_dist = (x - self.width).abs()
+        for run in self.runs {
+            for g in run.glyphs {
+                let d_left = (x - g.position.x).abs()
+                if d_left < best_dist {
+                    best_dist = d_left
+                    best_idx = g.index
+                }
+            }
+        }
+        return best_idx
+    }
+}
+
+pub struct WrappedLine {
+    pub text: String
+    pub lines: List<ShapedLine>
+    pub wrap_boundaries: List<usize>
+}
+
+impl WrappedLine {
+    pub fn size(self, line_height: f32) -> Size {
+        var max_w = 0.0f32
+        for line in self.lines {
+            if line.width > max_w {
+                max_w = line.width
+            }
+        }
+        let h = f32.nearest(self.lines.len()) * line_height
+        return Size.new(max_w, h)
+    }
+}
+
+pub struct GlyphRasterParams {
+    pub font_id: FontId
+    pub glyph: GlyphId
+    pub font_size: f32
+    pub scale_factor: f32 = 1.0f32
+    pub subpixel_x: i32 = 0
+    pub subpixel_y: i32 = 0
+    pub is_emoji: bool = false
+}
+
+pub interface TextSystem {
+    fn resolve_font(mut self, font: Font) -> FontId
+    fn font_metrics(self, font_id: FontId) -> FontMetrics
+    fn glyph_for_char(self, font_id: FontId, ch: u32) -> GlyphId?
+    fn advance(self, font_id: FontId, glyph: GlyphId, font_size: f32) -> f32
+    fn shape_line(mut self, text: String, font_size: f32, runs: List<TextRun>) -> ShapedLine
+    fn raster_bounds(self, params: GlyphRasterParams) -> IntBounds
+    fn rasterize_glyph(self, params: GlyphRasterParams, bounds: IntBounds) -> List<u8>
+}
+
+/// Pure deterministic monospace/proportional fallback shaper used by HeadlessTextSystem and as a fallback.
+pub fn shape_line_simple(text: String, font_size: f32, font_id: FontId, metrics: FontMetrics) -> ShapedLine {
+    let char_w = font_size * 0.6f32
+    var glyphs = List<ShapedGlyph>()
+    var x = 0.0f32
+    var byte_idx: usize = 0
+    for r in text.runes() {
+        let cp = u32(r)
+        let adv = if cp == 9u32 { char_w * 4.0f32 } else if cp >= 0x1100u32 and cp <= 0x115Fu32 { char_w * 2.0f32 } else { char_w }
+        glyphs.push(ShapedGlyph {
+            glyph: GlyphId { id: cp },
+            position: Point.new(x, 0.0f32),
+            index: byte_idx,
+            is_emoji: cp >= 0x1F300u32,
+            advance: adv,
+        })
+        x += adv
+        if cp < 0x80u32 {
+            byte_idx += 1
+        } else if cp < 0x800u32 {
+            byte_idx += 2
+        } else if cp < 0x10000u32 {
+            byte_idx += 3
+        } else {
+            byte_idx += 4
+        }
+    }
+    var runs = List<ShapedRun>()
+    runs.push(ShapedRun { font_id, glyphs })
+    return ShapedLine {
+        text: text.copy(),
+        width: x,
+        ascent: metrics.ascent_px(font_size),
+        descent: metrics.descent_px(font_size),
+        font_size,
+        runs,
+    }
+}
+
+fn slice_text_runs(runs: List<TextRun>, seg_start: usize, seg_end: usize) -> List<TextRun> {
+    var out = List<TextRun>()
+    if runs.len() == 0 or seg_end <= seg_start {
+        return out
+    }
+    var pos: usize = 0usize
+    for r in runs {
+        let r_start = pos
+        let r_end = pos + r.len
+        pos = r_end
+        if r_end <= seg_start { continue }
+        if r_start >= seg_end { break }
+        let lo = if r_start > seg_start { r_start } else { seg_start }
+        let hi = if r_end < seg_end { r_end } else { seg_end }
+        if hi > lo {
+            var copy_run = r.copy()
+            copy_run.len = hi - lo
+            out.push(copy_run)
+        }
+    }
+    return out
+}
+
+/// Wraps text to `wrap_width` using UAX #14 break opportunities, optional line clamp and truncation.
+pub fn wrap_text<TS: TextSystem>(
+    ts: mut TS,
+    text: String,
+    font_size: f32,
+    runs: List<TextRun>,
+    wrap_width: f32?,
+    line_clamp: i32?,
+    overflow: TextOverflow,
+) -> WrappedLine {
+    let total_len = text.len()
+    var out_lines = List<ShapedLine>()
+    var boundaries = List<usize>()
+    if total_len == 0 {
+        out_lines.push(ts.shape_line(String(), font_size, runs))
+        return WrappedLine { text: text.copy(), lines: out_lines, wrap_boundaries: boundaries }
+    }
+
+    // Fast path: single-line text without CR/LF that fits within wrap_width (skips UAX #14 allocation & scanning).
+    var has_nl = false
+    for i in 0usize..total_len {
+        let b = text.byte_at(i)
+        if b == 10u8 or b == 13u8 {
+            has_nl = true
+            break
+        }
+    }
+    if not has_nl {
+        let shaped_all = ts.shape_line(text, font_size, runs)
+        let fits = if let max_w = wrap_width { shaped_all.width <= max_w + 0.01f32 } else { true }
+        if fits {
+            out_lines.push(shaped_all)
+            return WrappedLine { text: text.copy(), lines: out_lines, wrap_boundaries: boundaries }
+        }
+    }
+
+    let breaks = opportunities_utf8(text)
+
+    var start: usize = 0
+    while start < total_len {
+        var hard_end = total_len
+        var i = start + 1
+        while i < total_len {
+            if breaks[i] == BREAK_MANDATORY {
+                hard_end = i
+                break
+            }
+            i += 1
+        }
+        var segment_end = hard_end
+        let bytes = text.to_bytes()
+        while segment_end > start and (bytes[segment_end - 1] == b'\n' or bytes[segment_end - 1] == b'\r') {
+            segment_end -= 1
+        }
+
+        if let max_w = wrap_width {
+            var seg_start = start
+            while seg_start < segment_end {
+                let candidate = text[seg_start..segment_end]
+                let cand_runs = slice_text_runs(runs, seg_start, segment_end)
+                var full_line = ts.shape_line(candidate, font_size, cand_runs)
+                full_line.doc_byte_offset = seg_start
+                if full_line.width <= max_w or max_w <= 0.0f32 {
+                    out_lines.push(full_line)
+                    seg_start = segment_end
+                    break
+                }
+                // O(N): Find the furthest UAX #14 break opportunity using the already-shaped `full_line` offsets!
+                var best_break: usize? = none
+                var j = seg_start + 1
+                while j < segment_end {
+                    if breaks[j] == BREAK_ALLOWED {
+                        let rel_w = full_line.x_for_index(j - seg_start)
+                        if rel_w <= max_w {
+                            best_break = some(j)
+                        } else {
+                            break
+                        }
+                    }
+                    j += 1
+                }
+                if let brk = best_break {
+                    var sl = ts.shape_line(text[seg_start..brk], font_size, slice_text_runs(runs, seg_start, brk))
+                    sl.doc_byte_offset = seg_start
+                    out_lines.push(sl)
+                    boundaries.push(brk)
+                    seg_start = brk
+                } else {
+                    // Emergency character break inside an unbreakable long token.
+                    var cut = full_line.closest_index_for_x(max_w)
+                    if cut == 0 {
+                        // Advance by at least one UTF-8 rune.
+                        var step: usize = 1
+                        while seg_start + step < segment_end and (bytes[seg_start + step] & 0xC0u8) == 0x80u8 {
+                            step += 1
+                        }
+                        cut = step
+                    }
+                    let next_pos = seg_start + cut
+                    var sl = ts.shape_line(text[seg_start..next_pos], font_size, slice_text_runs(runs, seg_start, next_pos))
+                    sl.doc_byte_offset = seg_start
+                    out_lines.push(sl)
+                    boundaries.push(next_pos)
+                    seg_start = next_pos
+                }
+            }
+            if segment_end == start {
+                var sl = ts.shape_line(String(), font_size, List<TextRun>())
+                sl.doc_byte_offset = start
+                out_lines.push(sl)
+            }
+        } else {
+            var sl = ts.shape_line(text[start..segment_end], font_size, slice_text_runs(runs, start, segment_end))
+            sl.doc_byte_offset = start
+            out_lines.push(sl)
+        }
+
+        if hard_end < total_len {
+            boundaries.push(hard_end)
+        }
+        start = hard_end
+    }
+
+    // Apply line clamp + ellipsis truncation if requested.
+    if let clamp = line_clamp {
+        let max_lines = usize.wrap(if clamp < 1 { 1 } else { clamp })
+        if out_lines.len() > max_lines {
+            var clamped = List<ShapedLine>()
+            for idx in 0usize..max_lines {
+                if idx + 1 == max_lines and overflow != TextOverflow.Clip {
+                    let off = out_lines[idx].doc_byte_offset
+                    var truncated = truncate_line(mut ts, out_lines[idx].text, font_size, slice_text_runs(runs, off, off + out_lines[idx].text.len()), wrap_width ?? out_lines[idx].width, overflow)
+                    truncated.doc_byte_offset = off
+                    clamped.push(truncated)
+                } else {
+                    clamped.push(out_lines[idx].copy())
+                }
+            }
+            out_lines = clamped
+        }
+    } else if overflow != TextOverflow.Clip and out_lines.len() == 1 {
+        if let max_w = wrap_width {
+            if out_lines[0].width > max_w {
+                let off = out_lines[0].doc_byte_offset
+                var truncated = truncate_line(mut ts, out_lines[0].text, font_size, slice_text_runs(runs, off, off + out_lines[0].text.len()), max_w, overflow)
+                truncated.doc_byte_offset = off
+                out_lines[0] = truncated
+            }
+        }
+    }
+
+    return WrappedLine { text: text.copy(), lines: out_lines, wrap_boundaries: boundaries }
+}
+
+pub fn truncate_line<TS: TextSystem>(
+    ts: mut TS,
+    text: String,
+    font_size: f32,
+    runs: List<TextRun>,
+    max_width: f32,
+    mode: TextOverflow,
+) -> ShapedLine {
+    let full = ts.shape_line(text, font_size, runs)
+    if full.width <= max_width or mode == TextOverflow.Clip {
+        return full
+    }
+    let ellipsis = String("…")
+    let ell_w = ts.shape_line(ellipsis, font_size, runs).width
+    if max_width <= ell_w {
+        return ts.shape_line(ellipsis, font_size, runs)
+    }
+    var rune_starts = List<usize>()
+    var b: usize = 0
+    for r in text.runes() {
+        rune_starts.push(b)
+        let cp = u32(r)
+        b += if cp < 0x80u32 { 1 } else if cp < 0x800u32 { 2 } else if cp < 0x10000u32 { 3 } else { 4 }
+    }
+    rune_starts.push(text.len())
+    let count = rune_starts.len() - 1
+    if mode == TextOverflow.TruncateStart {
+        var keep = count
+        while keep > 0 {
+            let cand = "{ellipsis}{text[rune_starts[count - keep]..text.len()]}"
+            let shaped = ts.shape_line(cand, font_size, runs)
+            if shaped.width <= max_width {
+                return shaped
+            }
+            keep -= 1
+        }
+        return ts.shape_line(ellipsis, font_size, runs)
+    }
+    if mode == TextOverflow.TruncateMiddle {
+        var keep = count
+        while keep > 1 {
+            let left_n = keep / 2
+            let right_n = keep - left_n
+            let cand = "{text[0..rune_starts[left_n]]}{ellipsis}{text[rune_starts[count - right_n]..text.len()]}"
+            let shaped = ts.shape_line(cand, font_size, runs)
+            if shaped.width <= max_width {
+                return shaped
+            }
+            keep -= 1
+        }
+        return ts.shape_line(ellipsis, font_size, runs)
+    }
+    var keep = count
+    while keep > 0 {
+        let cand = "{text[0..rune_starts[keep]]}{ellipsis}"
+        let shaped = ts.shape_line(cand, font_size, runs)
+        if shaped.width <= max_width {
+            return shaped
+        }
+        keep -= 1
+    }
+    return ts.shape_line(ellipsis, font_size, runs)
+}
+
+struct MockTextSystem {
+    metrics: FontMetrics = FontMetrics()
+}
+
+impl TextSystem for MockTextSystem {
+    fn resolve_font(mut self, font: Font) -> FontId {
+        _ = font
+        return FontId { id: 1 }
+    }
+
+    fn font_metrics(self, font_id: FontId) -> FontMetrics {
+        _ = font_id
+        return self.metrics
+    }
+
+    fn glyph_for_char(self, font_id: FontId, ch: u32) -> GlyphId? {
+        _ = font_id
+        return some(GlyphId { id: ch })
+    }
+
+    fn advance(self, font_id: FontId, glyph: GlyphId, font_size: f32) -> f32 {
+        _ = font_id
+        _ = glyph
+        return font_size * 0.6f32
+    }
+
+    fn shape_line(mut self, text: String, font_size: f32, runs: List<TextRun>) -> ShapedLine {
+        _ = runs
+        return shape_line_simple(text, font_size, FontId { id: 1 }, self.metrics)
+    }
+
+    fn raster_bounds(self, params: GlyphRasterParams) -> IntBounds {
+        let w = i32.saturate((params.font_size * 0.6f32 * params.scale_factor).ceil())
+        let h = i32.saturate((params.font_size * params.scale_factor).ceil())
+        return IntBounds.new(0, 0, w, h)
+    }
+
+    fn rasterize_glyph(self, params: GlyphRasterParams, bounds: IntBounds) -> List<u8> {
+        _ = params
+        var out = List<u8>()
+        let n = usize.wrap(bounds.width * bounds.height)
+        for _i in 0usize..n {
+            out.push(255u8)
+        }
+        return out
+    }
+}
+
+@test
+fn test_text_wrap_and_truncate() {
+    var ts = MockTextSystem()
+    let wrapped = wrap_text(mut ts, "hello world from calx", 10.0f32, List<TextRun>(), some(60.0f32), none, TextOverflow.Clip)
+    assert(wrapped.lines.len() >= 2)
+    let trunc = truncate_line(mut ts, "super_long_filename.calx", 10.0f32, List<TextRun>(), 60.0f32, TextOverflow.TruncateMiddle)
+    assert(trunc.width <= 60.0f32)
+}

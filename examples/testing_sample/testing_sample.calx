@@ -1,0 +1,84 @@
+/// Gpx.Testing.Sample example (ports examples/Gpx.Testing.Sample): sign-up form driven purely by real clicks and keyboard typing.
+import gpx.accessibility.{AccessibilityRole}
+import gpx.element.{Element, UiCommand}
+import gpx.ui.{div, vstack}
+import gpx.view.{View, ViewCx}
+import gpx_components.{handle_text_input_command}
+import gpx_components.text_edit_model.{TextEditModel}
+import gpx_desktop.{DesktopApp}
+import gpx_kit.{Kit}
+import gpx_testing.{Loc, UiSession}
+
+pub struct SignUpForm {
+    pub email: TextEditModel
+    pub password: TextEditModel
+    pub accepted_terms: bool = false
+    pub submitted: bool = false
+}
+
+impl SignUpForm {
+    pub fn new() -> SignUpForm {
+        return SignUpForm {
+            email: TextEditModel.new("", "you@example.com"),
+            password: TextEditModel.new("", "Password", false, true),
+        }
+    }
+
+    pub fn can_submit(self) -> bool {
+        return self.email.text.contains("@") and self.password.rune_count() >= 8 and self.accepted_terms
+    }
+}
+
+impl View for SignUpForm {
+    fn render(self, cx: mut ViewCx) -> Element {
+        let k = Kit.from_cx(cx)
+        let status = if self.submitted { "Welcome, {self.email.text}!" } else { "Create your account" }
+        return k.root(
+            vstack([
+                div().id("status").role(AccessibilityRole.Heading).aria_label(status).text_child(status),
+                k.text_field("email", self.email).label("Email").el(),
+                k.text_field("password", self.password).label("Password").el(),
+                k.checkbox("Accept Terms", self.accepted_terms).id("terms").on_change("signup::ToggleTerms").el(),
+                k.button("Create Account").id("submit").primary().disabled(not self.can_submit()).on_click("signup::Submit").el(),
+            ]).id("signup").size_full().gap_3().p_4()
+        )
+    }
+
+    fn update(mut self, cmd: UiCommand, cx: mut ViewCx) {
+        if handle_text_input_command(mut self.email, "email", cmd) {
+            cx.notify()
+            return
+        }
+        if handle_text_input_command(mut self.password, "password", cmd) {
+            cx.notify()
+            return
+        }
+        if cmd.is_action("signup::ToggleTerms") {
+            self.accepted_terms = not self.accepted_terms
+            cx.notify()
+        } else if cmd.is_action("signup::Submit") and self.can_submit() {
+            self.submitted = true
+            cx.notify()
+        }
+    }
+}
+
+fn main() {
+    let res = DesktopApp.run(SignUpForm.new(), "GPUI.Calx Sign Up", 480.0, 360.0)
+    println("TestingSample ran on {res.backend}: frames={res.frames_drawn}, primitives={res.primitives}")
+}
+
+@test
+fn test_signup_flow() ! String {
+    var app = UiSession.mount(SignUpForm.new(), 480.0, 360.0, "Sign Up")
+    try app.expect_disabled(Loc.button("Create Account"), true)
+    // Type through real pointer focus + KeyDown events (no direct model mutation).
+    try app.fill(Loc.text_input("Email"), "jens@example.com")
+    try app.fill(Loc.text_input("Password"), "supersecret")
+    try app.click(Loc.checkbox("Accept Terms"))
+    try app.expect_checked(Loc.checkbox("Accept Terms"), true)
+    try app.expect_disabled(Loc.button("Create Account"), false)
+    try app.click_button("Create Account")
+    assert(app.view.submitted)
+    try app.expect_visible(Loc.role_named(AccessibilityRole.Heading, "Welcome, jens@example.com!"))
+}

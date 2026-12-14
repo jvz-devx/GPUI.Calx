@@ -1,0 +1,9 @@
+[package]
+name = "gpx_lint"
+version = "0.1.0"
+description = "GPX static analyzer and architecture layer verifier for Calx apps (ports Gpx.Analyzers)"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }

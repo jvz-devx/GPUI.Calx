@@ -1,0 +1,254 @@
+/// Windows backend: Win32 VK_* keystroke mapping, DPI scaling, D3D11/wgpu policy, UIA/AccessKit tree bridge,
+/// `cosmic-text` system font shaping/rasterization, `arboard` clipboard, and `wgpu` + `winit` desktop host.
+import gpx.accessibility.{AccessibilityRole, AccessibilityTree}
+import gpx.color.{Rgba}
+import gpx.geometry.{IntBounds}
+import gpx.keymap.{Keystroke, Modifiers}
+import gpx.platform.{DesktopRendererRequest, ScrollbarSettings}
+import gpx.software_raster.{SoftwarePixels}
+import gpx.text_style.{Font, TextRun}
+import gpx.text_system.{FontId, FontMetrics, GlyphId, GlyphRasterParams, ShapedLine, TextSystem}
+import gpx.view.{View, ViewCx}
+import gpx_cross_native.{CrossHostInfo, CrossWindowRunSummary, cross_clipboard_read, cross_clipboard_write, cross_host_info}
+import gpx_renderer_wgpu.{WgpuBackendChoice}
+import gpx_renderer_wgpu.cross_host.{CrossDesktopHost, CrossTextSystem, build_cross_accesskit_summary}
+
+/// Maps Win32 virtual key codes (VK_*) to GPUI keystroke names.
+pub fn key_name_from_win32_vk(vk: u32) -> String {
+    if vk == 0x0Du32 { return String("enter") }
+    if vk == 0x09u32 { return String("tab") }
+    if vk == 0x20u32 { return String("space") }
+    if vk == 0x08u32 { return String("backspace") }
+    if vk == 0x1Bu32 { return String("escape") }
+    if vk == 0x2Eu32 { return String("delete") }
+    if vk == 0x24u32 { return String("home") }
+    if vk == 0x23u32 { return String("end") }
+    if vk == 0x21u32 { return String("pageup") }
+    if vk == 0x22u32 { return String("pagedown") }
+    if vk == 0x25u32 { return String("left") }
+    if vk == 0x26u32 { return String("up") }
+    if vk == 0x27u32 { return String("right") }
+    if vk == 0x28u32 { return String("down") }
+    if vk >= 0x70u32 and vk <= 0x7Bu32 {
+        return "f{vk - 0x6Fu32}"
+    }
+    if vk >= 0x41u32 and vk <= 0x5Au32 {
+        if let r = rune.try_from(vk + 32u32) {
+            return "{r}"
+        }
+    }
+    if vk >= 0x30u32 and vk <= 0x39u32 {
+        if let r = rune.try_from(vk) {
+            return "{r}"
+        }
+    }
+    return "vk_{vk}"
+}
+
+pub fn keystroke_from_win32(vk: u32, ctrl: bool, alt: bool, shift: bool, win_key: bool, ch: String = "") -> Keystroke {
+    let mods = Modifiers { control: ctrl, alt, shift, platform: win_key, function: false }
+    let key = key_name_from_win32_vk(vk)
+    let kc: String? = if ch.len() > 0 { some(ch.copy()) } else { none }
+    return Keystroke { modifiers: mods, key, key_char: kc }
+}
+
+/// Computes Windows per-monitor DPI scale factor from Win32 DPI (96 = 1.0).
+pub fn dpi_to_scale(dpi: u32) -> f32 {
+    if dpi == 0u32 {
+        return 1.0f32
+    }
+    return f32.nearest(dpi) / 96.0f32
+}
+
+/// Maps GPUI AccessibilityRole to Windows UI Automation ControlTypeId constants (UIA_*ControlTypeId).
+pub fn uia_control_type_id(role: AccessibilityRole) -> i32 {
+    return match role {
+        AccessibilityRole.Button => 50000,
+        AccessibilityRole.Checkbox => 50002,
+        AccessibilityRole.Switch => 50002,
+        AccessibilityRole.ComboBox => 50003,
+        AccessibilityRole.TextInput => 50004,
+        AccessibilityRole.TextArea => 50004,
+        AccessibilityRole.Link => 50005,
+        AccessibilityRole.Image => 50006,
+        AccessibilityRole.ListItem => 50007,
+        AccessibilityRole.List => 50008,
+        AccessibilityRole.Menu => 50009,
+        AccessibilityRole.MenuItem => 50011,
+        AccessibilityRole.ProgressBar => 50012,
+        AccessibilityRole.Radio => 50013,
+        AccessibilityRole.Slider => 50015,
+        AccessibilityRole.TabList => 50018,
+        AccessibilityRole.Tab => 50019,
+        AccessibilityRole.StaticText => 50020,
+        AccessibilityRole.Toolbar => 50021,
+        AccessibilityRole.Tree => 50023,
+        AccessibilityRole.TreeItem => 50024,
+        AccessibilityRole.Group => 50026,
+        AccessibilityRole.Table => 50036,
+        AccessibilityRole.Cell => 50029,
+        AccessibilityRole.Dialog => 50032,
+        _ => 50033,
+    }
+}
+
+/// Default Windows GPU renderer selection: routes `Auto`/`BuiltIn` through `Wgpu` (DX12/Vulkan).
+pub fn default_windows_renderer(req: DesktopRendererRequest) -> DesktopRendererRequest {
+    return match req {
+        DesktopRendererRequest.Auto => DesktopRendererRequest.Wgpu,
+        DesktopRendererRequest.BuiltIn => DesktopRendererRequest.Wgpu,
+        _ => req,
+    }
+}
+
+pub fn scrollbar_settings_from_windows(dynamic_scrollbars: bool) -> ScrollbarSettings {
+    return ScrollbarSettings { auto_hide: dynamic_scrollbars, jump_to_click: false }
+}
+
+/// Converts a GPUI.Calx `AccessibilityTree` into an `accesskit::TreeUpdate` (backing UI Automation on Windows).
+pub fn build_windows_accesskit_summary(tree: AccessibilityTree) -> String {
+    return build_cross_accesskit_summary(tree)
+}
+
+pub fn windows_host_info() -> CrossHostInfo {
+    return cross_host_info()
+}
+
+pub fn windows_clipboard_write(text: String) ! String {
+    match cross_clipboard_write(text) {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+}
+
+pub fn windows_clipboard_read() -> String ! String {
+    match cross_clipboard_read() {
+        ok(s) => return s,
+        err(e) => fail "{e}",
+    }
+}
+
+/// Windows text system delegating to the unified `CrossTextSystem` (`cosmic-text` + `swash`).
+pub struct WindowsTextSystem {
+    inner: CrossTextSystem
+}
+
+impl WindowsTextSystem {
+    pub fn create() -> WindowsTextSystem {
+        return WindowsTextSystem { inner: CrossTextSystem.create() }
+    }
+
+    pub fn font_face_count(self) -> u32 {
+        return self.inner.font_face_count()
+    }
+}
+
+impl TextSystem for WindowsTextSystem {
+    fn resolve_font(mut self, font: Font) -> FontId {
+        return self.inner.resolve_font(font)
+    }
+
+    fn font_metrics(self, font_id: FontId) -> FontMetrics {
+        return self.inner.font_metrics(font_id)
+    }
+
+    fn glyph_for_char(self, font_id: FontId, ch: u32) -> GlyphId? {
+        return self.inner.glyph_for_char(font_id, ch)
+    }
+
+    fn advance(self, font_id: FontId, glyph: GlyphId, font_size: f32) -> f32 {
+        return self.inner.advance(font_id, glyph, font_size)
+    }
+
+    fn shape_line(mut self, text: String, font_size: f32, runs: List<TextRun>) -> ShapedLine {
+        return self.inner.shape_line(text, font_size, runs)
+    }
+
+    fn raster_bounds(self, params: GlyphRasterParams) -> IntBounds {
+        return self.inner.raster_bounds(params)
+    }
+
+    fn rasterize_glyph(self, params: GlyphRasterParams, bounds: IntBounds) -> List<u8> {
+        return self.inner.rasterize_glyph(params, bounds)
+    }
+}
+
+/// Windows desktop host delegating to `CrossDesktopHost<V>` (`wgpu` + `cosmic-text` + `accesskit_winit` + `winit`).
+pub struct WindowsDesktopHost<V: View> {
+    pub host: CrossDesktopHost<V>
+}
+
+impl<V: View> WindowsDesktopHost<V> {
+    pub fn open(
+        view: own V,
+        title: String,
+        width: f64 = 800.0,
+        height: f64 = 600.0,
+        dark: bool = true,
+        backend_choice: WgpuBackendChoice = WgpuBackendChoice.Auto,
+    ) -> WindowsDesktopHost<V> {
+        return WindowsDesktopHost {
+            host: CrossDesktopHost.open(view, title, width, height, dark, backend_choice),
+        }
+    }
+
+    pub fn open_with_cx(
+        view: own V,
+        cx: own ViewCx,
+        title: String,
+        width: f64 = 800.0,
+        height: f64 = 600.0,
+        backend_choice: WgpuBackendChoice = WgpuBackendChoice.Auto,
+    ) -> WindowsDesktopHost<V> {
+        return WindowsDesktopHost {
+            host: CrossDesktopHost.open_with_cx(view, cx, title, width, height, backend_choice),
+        }
+    }
+
+    pub fn draw_wgpu_frame(mut self, clear: Rgba? = none) -> SoftwarePixels ! String {
+        return try self.host.draw_wgpu_frame(clear)
+    }
+
+    pub fn accesskit_summary(self) -> String {
+        return self.host.accesskit_summary()
+    }
+
+    pub fn run_live_window(self: own WindowsDesktopHost<V>, title: String, max_frames: u32 = 0u32, visible: bool = true) -> CrossWindowRunSummary ! String {
+        return try self.host.run_live_window(title, max_frames, visible)
+    }
+}
+
+@test
+fn test_windows_platform_cosmic_text_accesskit_and_win32() {
+    let ks = keystroke_from_win32(0x4Bu32, true, false, false, false, String("k"))
+    assert(ks.key == "k" and ks.modifiers.control)
+    assert((dpi_to_scale(144u32) - 1.5f32).abs() < 0.01f32)
+    assert(uia_control_type_id(AccessibilityRole.Button) == 50000)
+    assert(default_windows_renderer(DesktopRendererRequest.Auto) == DesktopRendererRequest.Wgpu)
+    assert(scrollbar_settings_from_windows(true).auto_hide)
+
+    let info = windows_host_info()
+    assert(info.supports_winit and info.supports_accesskit and info.supports_cosmic_text and info.supports_arboard)
+
+    var ts = WindowsTextSystem.create()
+    assert(ts.font_face_count() > 0u32)
+    let fid = ts.resolve_font(Font.default_ui())
+    assert(fid.id > 0)
+    let g_m = ts.glyph_for_char(fid, u32(b'M'))!
+    let g_l = ts.glyph_for_char(fid, u32(b'l'))!
+    assert(ts.advance(fid, g_m, 16.0f32) > ts.advance(fid, g_l, 16.0f32) * 1.4f32)
+
+    let line = ts.shape_line(String("Windows Wgpu"), 16.0f32, List<TextRun>())
+    assert(line.width > 40.0f32 and line.runs.len() > 0)
+    let first_g = line.runs[0].glyphs[0]
+    let gparams = GlyphRasterParams {
+        font_id: line.runs[0].font_id,
+        glyph: first_g.glyph,
+        font_size: 16.0f32,
+        scale_factor: 2.0f32,
+        is_emoji: first_g.is_emoji,
+    }
+    let rb = ts.raster_bounds(gparams)
+    let px = ts.rasterize_glyph(gparams, rb)
+    assert(rb.width > 0 and rb.height > 0 and px.len() > 0)
+}

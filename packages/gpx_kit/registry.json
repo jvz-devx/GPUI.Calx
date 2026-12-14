@@ -1,0 +1,310 @@
+{
+  "format": "gpx-kit-registry",
+  "version": 1,
+  "about": "Components ./gx add can copy into an app. Paths are relative to src/Gpx.Kit. A copy keeps using Gpx.Kit for the Base layer (Gpx.ComponentKit.Base), the theme (KitTheme) and shared styles (KitStyle), so the app still references src/Gpx.Kit. requires: other entries copied along because they share internal types.",
+  "order": [
+    "button",
+    "toggles",
+    "text-field",
+    "text-area",
+    "radio-group",
+    "slider",
+    "progress-bar",
+    "expander",
+    "splitter",
+    "numeric-up-down",
+    "date-picker",
+    "tabs",
+    "menu",
+    "select",
+    "dialog",
+    "command-palette",
+    "data-grid",
+    "tree",
+    "list-box",
+    "styles"
+  ],
+  "components": {
+    "button": {
+      "title": "Button",
+      "files": [
+        "Components/Button.cs"
+      ],
+      "requires": [],
+      "types": [
+        "Button",
+        "ButtonVariant"
+      ]
+    },
+    "toggles": {
+      "title": "Checkbox and Switch",
+      "files": [
+        "Components/Toggles.cs"
+      ],
+      "requires": [],
+      "types": [
+        "Checkbox",
+        "Switch"
+      ]
+    },
+    "radio-group": {
+      "title": "RadioGroup",
+      "files": [
+        "Components/RadioGroup.cs"
+      ],
+      "requires": [],
+      "types": [
+        "RadioGroup"
+      ]
+    },
+    "slider": {
+      "title": "Slider",
+      "files": [
+        "Components/Slider.cs"
+      ],
+      "requires": [],
+      "types": [
+        "Slider"
+      ]
+    },
+    "progress-bar": {
+      "title": "ProgressBar",
+      "files": [
+        "Components/ProgressBar.cs"
+      ],
+      "requires": [],
+      "types": [
+        "ProgressBar"
+      ]
+    },
+    "expander": {
+      "title": "Expander",
+      "files": [
+        "Components/Expander.cs"
+      ],
+      "requires": [],
+      "types": [
+        "Expander"
+      ]
+    },
+    "splitter": {
+      "title": "Splitter",
+      "files": [
+        "Components/Splitter.cs"
+      ],
+      "requires": [],
+      "types": [
+        "Splitter"
+      ]
+    },
+    "numeric-up-down": {
+      "title": "NumericUpDown",
+      "files": [
+        "Components/NumericUpDown.cs"
+      ],
+      "requires": [],
+      "types": [
+        "NumericUpDown",
+        "NumericUpDownActions"
+      ]
+    },
+    "date-picker": {
+      "title": "DatePicker",
+      "files": [
+        "Components/DatePicker.cs"
+      ],
+      "requires": [],
+      "types": [
+        "Calendar",
+        "DatePicker"
+      ]
+    },
+    "text-field": {
+      "title": "TextField",
+      "files": [
+        "Components/TextField.cs"
+      ],
+      "requires": [],
+      "types": [
+        "TextField"
+      ]
+    },
+    "text-area": {
+      "title": "TextArea",
+      "files": [
+        "Components/TextArea.cs"
+      ],
+      "requires": [],
+      "types": [
+        "TextArea"
+      ]
+    },
+    "tabs": {
+      "title": "Tabs",
+      "files": [
+        "Components/Tabs.cs"
+      ],
+      "requires": [],
+      "types": [
+        "Tabs"
+      ]
+    },
+    "menu": {
+      "title": "DropdownMenu, ContextMenu, MenuItem",
+      "files": [
+        "Components/Menu.cs"
+      ],
+      "requires": [],
+      "types": [
+        "DropdownMenu",
+        "ContextMenu",
+        "MenuItem",
+        "MenuItemKind",
+        "KeyDisplay",
+        "KeyDisplayOs"
+      ]
+    },
+    "select": {
+      "title": "Select",
+      "files": [
+        "Components/Select.cs"
+      ],
+      "requires": [
+        "menu"
+      ],
+      "types": [
+        "Select"
+      ]
+    },
+    "dialog": {
+      "title": "Dialog, Popover, Tooltip",
+      "files": [
+        "Components/Dialog.cs"
+      ],
+      "requires": [],
+      "types": [
+        "Dialog",
+        "Popover",
+        "Tooltip"
+      ]
+    },
+    "command-palette": {
+      "title": "CommandPalette",
+      "files": [
+        "Components/CommandPalette.cs"
+      ],
+      "requires": [
+        "menu"
+      ],
+      "types": [
+        "CommandPalette",
+        "Command",
+        "CommandPaletteActions"
+      ]
+    },
+    "data-grid": {
+      "title": "DataGrid",
+      "files": [
+        "Components/DataGrid.cs"
+      ],
+      "requires": [],
+      "types": [
+        "DataGrid",
+        "DataGridState",
+        "DataGridColumn"
+      ]
+    },
+    "tree": {
+      "title": "Tree",
+      "files": [
+        "Components/Tree.cs"
+      ],
+      "requires": [],
+      "types": [
+        "Tree",
+        "TreeState"
+      ]
+    },
+    "list-box": {
+      "title": "ListBox",
+      "files": [
+        "Components/ListBox.cs"
+      ],
+      "requires": [],
+      "types": [
+        "ListBox",
+        "ListBoxState",
+        "ListBoxSelectionMode"
+      ]
+    },
+    "styles": {
+      "title": "KitSize and KitStyle (sizes, focus ring, popover surface)",
+      "files": [
+        "Components/Common.cs"
+      ],
+      "requires": [],
+      "types": [
+        "KitSize",
+        "KitStyle"
+      ]
+    }
+  },
+  "fileHashes": {
+    "Components/Button.cs": "87061f0f04ec0faa983aeaa7f44a64eea52b43029d64da41bf3bfd5f24550cc9",
+    "Components/Toggles.cs": "45564f999d08e46164375e1b014574d105728c712cadde49f27843cbf64a550a",
+    "Components/TextArea.cs": "fb7f80c7f0ef91bddc552eaf041b352e366628d24038f06e0887d06db48bddfd",
+    "Components/TextField.cs": "c1081593f87d475b77a8d0dd1ddfc21ee23c587881641279b5604d02bb2ea248",
+    "Components/Tabs.cs": "3aecc67bd7b272a2b07ba92b8a6468a83232557fb781f454e0e7347fa5b76cfa",
+    "Components/Menu.cs": "9084999a8260c42fc00eba4cb5dbfb8509db5335e8128cfdcf65b62414c46a5e",
+    "Components/Select.cs": "42a38ca5d1986cc825afb60965b0c66b85b1de82c3f18549bd43510e83a0ae59",
+    "Components/Dialog.cs": "eaae07c4506370ff7a8b75634274176fdb7f4c00b3bf8b10309c67c97b75d284",
+    "Components/CommandPalette.cs": "294da2970110c2a028cc4c3dca09fc0b107262e3de651f743a2f4b9a8a86a4bb",
+    "Components/DataGrid.cs": "23f8aba1076f0c2864d630aaceb0857ba2fab670743220c32bb290c5b5498fc3",
+    "Components/Tree.cs": "07862b8ec8349eb683e2f23f37b98f2531faf8925514e9a7f45cd9739a5c4e1b",
+    "Components/Common.cs": "0fab269da3a435e8cef9deae19136b8406df29271b82d3979c7f5ef5b5c5def8",
+    "Components/RadioGroup.cs": "9e013c5cc2db381a630f6e5626ca8c9ef726c0d44cae5adc7666f9dad2dd79d8",
+    "Components/Slider.cs": "1fd34ca9f54f32351b3337ef28eea21f9c754b8fe58a83551236f7ce6b414ef7",
+    "Components/ProgressBar.cs": "4c7771fdc387cf328c79ffd8505f49dcdac14907e6920febfca97243bda94c92",
+    "Components/ListBox.cs": "286fa6d29dbd15471d528dad49e346c1912e2fff3c7715925d81fcbd61d40ddc",
+    "Components/Expander.cs": "2df75c70a408794161dbfbd0c1a4c295f25bdf2e61aa409dbf55f3b27b4b9906",
+    "Components/Splitter.cs": "3dfa62bd486a05be10d9b94c003f55a1d06bcb536a292d0fd147e772cacb4a40",
+    "Components/NumericUpDown.cs": "d43ca1677a646cd5c475517401ca5054456b3a25ecadbc7d3e62b1aa2ba4e30a",
+    "Components/DatePicker.cs": "646c5f99ace8a1fc1394e933ed8129b666e84d8fea7a1ca6ae33052220bb6d63"
+  },
+  "fileHashesAbout": "sha256 of each listed file at the last registry update. Gpx.Kit.Tests registry/* fails when a component file changes without updating its hash here (copies carry their own sha256 header from ./gx add).",
+  "aliases": {
+    "checkbox": "toggles",
+    "switch": "toggles",
+    "textfield": "text-field",
+    "textarea": "text-area",
+    "dropdown-menu": "menu",
+    "context-menu": "menu",
+    "popover": "dialog",
+    "tooltip": "dialog",
+    "palette": "command-palette",
+    "datagrid": "data-grid",
+    "table": "data-grid",
+    "common": "styles",
+    "radio": "radio-group",
+    "radiogroup": "radio-group",
+    "progress": "progress-bar",
+    "progressbar": "progress-bar",
+    "disclosure": "expander",
+    "collapsible": "expander",
+    "split": "splitter",
+    "resizable": "splitter",
+    "numeric": "numeric-up-down",
+    "spinbutton": "numeric-up-down",
+    "numericupdown": "numeric-up-down",
+    "calendar": "date-picker",
+    "datepicker": "date-picker",
+    "date": "date-picker",
+    "range": "slider",
+    "listbox": "list-box",
+    "list": "list-box"
+  },
+  "notCopyable": {
+    "toast": "Kit.Root draws Gpx.Kit's own toast queue, so a copied Toaster would never be shown. Restyle toasts through the theme instead.",
+    "base": "Base (focus scope, overlays, roving focus, list navigation) is shared runtime the components depend on. Keep it as a reference."
+  }
+}

@@ -1,0 +1,82 @@
+/// GPUI.Calx headless benchmark suite (ports bench/Gpx.HeadlessBench).
+import std.hint.{black_box}
+import std.time.{Instant}
+import gpx.color.{rgb}
+import gpx.element.{Element}
+import gpx.linebreak.{opportunities_utf8}
+import gpx_components.{VirtualGridState}
+import gpx_kit.{KitTheme, kit_data_grid, kit_root}
+import gpx_platform_headless.{TestAppContext}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    let end = unsafe { Instant.now() }
+    return end.secs_since(start) * 1000.0
+}
+
+fn bench_layout_and_scene(iterations: usize) -> f64 {
+    var cx = TestAppContext.new(1280.0f32, 720.0f32)
+    _ = cx.open_window("Bench")
+    let t0 = unsafe { Instant.now() }
+    for it in 0usize..iterations {
+        var grid = Element.div().id("root").size_full().grid().grid_cols("repeat(8, 1fr)").gap_1().p_2()
+        for cell in 0usize..64usize {
+            grid = grid.child(Element.div().id_indexed("c", cell).h_px(24.0f32).bg(rgb(0x1e293bu32)).rounded_sm().text_child("Cell {cell}"))
+        }
+        cx.draw(grid)
+        _ = black_box(cx.app.windows[0].profile.primitives + it)
+    }
+    return elapsed_ms(t0)
+}
+
+fn bench_software_raster(iterations: usize) -> f64 {
+    var cx = TestAppContext.new(320.0f32, 240.0f32)
+    _ = cx.open_window("RasterBench")
+    let root = Element.div().size_full().flex_col().gap_2().p_3().bg(rgb(0x0f172au32)).child(Element.div().w_full().h_px(60.0f32).bg(rgb(0x3b82f6u32)).rounded_md().text_child("GPUI.Calx")).child(Element.div().w_full().h_px(60.0f32).bg(rgb(0x22c55eu32)).rounded_md().text_child("SoftwareRaster"))
+    cx.draw(root)
+    let t0 = unsafe { Instant.now() }
+    for _i in 0usize..iterations {
+        let fb = cx.capture_frame()
+        _ = black_box(fb.pixels.len())
+    }
+    return elapsed_ms(t0)
+}
+
+fn bench_linebreak_uax14(iterations: usize) -> f64 {
+    let sample = "GPUI.Calx is a GPU-accelerated desktop UI framework with UAX #14 Unicode 17.0.0 line breaking, Flexbox and CSS Grid layout, and Playwright-style headless testing.\nSecond line with numbers 123,456.78 and quotes \"hello\"."
+    let t0 = unsafe { Instant.now() }
+    for _i in 0usize..iterations {
+        let brks = opportunities_utf8(sample)
+        _ = black_box(brks.len())
+    }
+    return elapsed_ms(t0)
+}
+
+fn bench_100k_grid_frame(iterations: usize) -> f64 {
+    var cx = TestAppContext.new(1024.0f32, 600.0f32)
+    _ = cx.open_window("GridBench")
+    let theme = KitTheme.dark()
+    let grid_state = VirtualGridState.new(100_000usize, 4usize, 28.0f32)
+    var rows = List<List<String>>()
+    for i in 0usize..24usize {
+        rows.push(["#{i}", "Studio {i}", "Open", "19900"])
+    }
+    let t0 = unsafe { Instant.now() }
+    for _i in 0usize..iterations {
+        let tree = kit_root(kit_data_grid("bench-grid", grid_state, ["ID", "Customer", "Status", "Cents"], rows, theme), List<Element>(), theme)
+        cx.draw(tree)
+        _ = black_box(cx.app.windows[0].profile.primitives)
+    }
+    return elapsed_ms(t0)
+}
+
+fn main() {
+    println("GPUI.Calx Headless Benchmarks")
+    let t_layout = bench_layout_and_scene(50usize)
+    println("  layout+scene (64-cell CSS Grid x50): {t_layout:.2} ms ({t_layout / 50.0:.3} ms/frame)")
+    let t_raster = bench_software_raster(10usize)
+    println("  software_raster (320x240 x10):       {t_raster:.2} ms ({t_raster / 10.0:.3} ms/frame)")
+    let t_lb = bench_linebreak_uax14(200usize)
+    println("  linebreak_uax14 (x200):              {t_lb:.2} ms ({t_lb / 200.0:.3} ms/call)")
+    let t_grid = bench_100k_grid_frame(50usize)
+    println("  virtual_100k_grid (x50):             {t_grid:.2} ms ({t_grid / 50.0:.3} ms/frame)")
+}

@@ -1,0 +1,25 @@
+# Public API snapshot for gpx_platform_headless
+
+## gpx_platform_headless.calx
+pub struct HeadlessTextSystem
+pub fn new() -> HeadlessTextSystem
+pub struct RecordedPrompt
+pub struct HeadlessPlatform
+pub fn new(size: Size = Size
+pub fn show_prompt(mut self, opts: PromptOptions) -> i32
+pub fn open_url(mut self, url: String)
+pub fn reveal_path(mut self, path: String)
+pub struct TestAppContext
+pub fn new(width: f32 = 800.0f32, height: f32 = 600.0f32, scale: f32 = 1.0f32) -> TestAppContext
+pub fn open_window(mut self, title: String = "Headless") -> WindowId
+pub fn draw(mut self, root: Element)
+pub fn advance_clock_ms(mut self, ms: i64) -> usize
+pub fn set_power_and_thermal(mut self, power: PowerMode, thermal: ThermalState)
+pub fn simulate_click(mut self, pos: Point, modifiers: Modifiers = Modifiers()) -> List<UiCommand>
+pub fn simulate_mouse_move(mut self, pos: Point)
+pub fn simulate_scroll(mut self, pos: Point, dx: f32, dy: f32) -> List<UiCommand>
+pub fn simulate_keystrokes(mut self, spec: String, is_macos: bool = true) -> List<UiCommand> ! String
+pub fn dispatch_ax_action(mut self, node_id: String, action: AccessibilityAction) -> List<UiCommand>
+pub fn ax_nodes(self) -> List<AccessibilityNode>
+pub fn capture_frame(self) -> SoftwarePixels
+pub fn capture_png(self) -> List<u8>

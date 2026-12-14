@@ -1,0 +1,157 @@
+# Public API snapshot for gpx_kit
+
+## gpx_kit.calx
+pub enum ButtonVariant: u8
+pub enum ControlSize: u8
+pub struct KitTheme
+pub fn from_theme(theme: own Theme) -> KitTheme
+pub fn dark() -> KitTheme
+pub fn light() -> KitTheme
+pub fn accent(self) -> Rgba
+pub struct RovingFocus
+pub fn move_next(mut self) -> usize
+pub fn move_prev(mut self) -> usize
+pub struct ToastItem
+pub fn info(id: String, title: String, message: String) -> ToastItem
+pub fn error(id: String, title: String, message: String) -> ToastItem
+pub struct TreeNodeItem
+pub fn branch(key: String, label: String, depth: i32 = 0, expanded: bool = true, selected: bool = false) -> TreeNodeItem
+pub fn leaf(key: String, label: String, depth: i32 = 0, selected: bool = false) -> TreeNodeItem
+pub struct MenuItemSpec
+pub fn of(id: String, label: String, shortcut: String = "", disabled: bool = false) -> MenuItemSpec
+pub struct TabItemSpec
+pub fn of(id: String, label: String, disabled: bool = false) -> TabItemSpec
+pub struct CommandPaletteItem
+pub fn of(id: String, title: String, category: String = "", shortcut: String = "") -> CommandPaletteItem
+pub fn filter_palette_items(items: List<CommandPaletteItem>, query: String) -> List<CommandPaletteItem>
+pub fn kit_root(content: own Element, overlays: own List<Element>, theme: KitTheme) -> Element
+pub fn kit_button(
+pub fn kit_checkbox(id: String, label: String, checked: bool, theme: KitTheme, on_click_tag: String = "") -> Element
+pub fn kit_switch(id: String, label: String, checked: bool, theme: KitTheme, on_click_tag: String = "") -> Element
+pub fn kit_radio_group(id: String, options: List<String>, selected_index: usize, theme: KitTheme, on_select_tag: String = "") -> Element
+pub fn kit_text_field(id: String, model: TextEditModel, theme: KitTheme, focus: FocusHandle? = none, label: String = "", focused: bool = false) -> Element
+pub fn kit_text_area(id: String, model: TextEditModel, theme: KitTheme, height_px: f32 = 120.0f32, focus: FocusHandle? = none, label: String = "", focused: bool = false) -> Element
+pub fn kit_progress_bar(id: String, value: f32, max_val: f32, theme: KitTheme, label: String = "Progress") -> Element
+pub fn kit_slider(id: String, value: f32, min_val: f32, max_val: f32, theme: KitTheme, label: String = "Slider", on_change_tag: String = "", on_drag_tag: String = "") -> Element
+pub fn kit_numeric_up_down(id: String, value: f64, theme: KitTheme, dec_tag: String = "", inc_tag: String = "") -> Element
+pub fn kit_expander(id: String, title: String, expanded: bool, body: own Element, theme: KitTheme, on_toggle_tag: String = "") -> Element
+pub fn kit_select(id: String, options: List<String>, selected: usize, open: bool, theme: KitTheme, on_toggle_tag: String = "", on_pick_tag: String = "") -> Element
+pub fn kit_tabs(id: String, tabs: List<TabItemSpec>, active_id: String, panel: own Element, theme: KitTheme, on_select_tag: String = "") -> Element
+pub fn kit_list_box(id: String, items: List<String>, selected: usize?, theme: KitTheme, on_select_tag: String = "") -> Element
+pub fn kit_tree(id: String, nodes: List<TreeNodeItem>, theme: KitTheme, on_activate_tag: String = "") -> Element
+pub fn kit_data_grid(
+pub fn kit_dialog(id: String, title: String, body: own Element, footer: own Element, theme: KitTheme) -> Element
+pub fn kit_menu(id: String, items: List<MenuItemSpec>, theme: KitTheme, on_select_tag: String = "") -> Element
+pub fn kit_command_palette(id: String, query: TextEditModel, items: List<CommandPaletteItem>, theme: KitTheme, on_run_tag: String = "") -> Element
+pub fn kit_toast_stack(toasts: List<ToastItem>, theme: KitTheme) -> Element
+pub fn kit_splitter(id: String, left_pane: own Element, right_pane: own Element, split_ratio: f32, theme: KitTheme) -> Element
+pub fn kit_date_picker(id: String, year: i32, month: i32, day: i32, theme: KitTheme, on_open_tag: String = "") -> Element
+pub struct ButtonBuilder
+pub fn id(own self, id: String) -> ButtonBuilder
+pub fn primary(own self) -> ButtonBuilder
+pub fn secondary(own self) -> ButtonBuilder
+pub fn ghost(own self) -> ButtonBuilder
+pub fn outline(own self) -> ButtonBuilder
+pub fn danger(own self) -> ButtonBuilder
+pub fn sm(own self) -> ButtonBuilder
+pub fn md(own self) -> ButtonBuilder
+pub fn lg(own self) -> ButtonBuilder
+pub fn disabled(own self, flag: bool = true) -> ButtonBuilder
+pub fn on_click(own self, action: String, payload: String = "") -> ButtonBuilder
+pub fn el(self) -> Element
+pub struct CheckboxBuilder
+pub fn id(own self, id: String) -> CheckboxBuilder
+pub fn on_change(own self, action: String) -> CheckboxBuilder
+pub fn el(self) -> Element
+pub struct SwitchBuilder
+pub fn id(own self, id: String) -> SwitchBuilder
+pub fn on_change(own self, action: String) -> SwitchBuilder
+pub fn el(self) -> Element
+pub struct RadioGroupBuilder
+pub fn on_select(own self, action: String) -> RadioGroupBuilder
+pub fn el(self) -> Element
+pub struct TextFieldBuilder
+pub fn label(own self, label: String) -> TextFieldBuilder
+pub fn focus(own self, handle: FocusHandle) -> TextFieldBuilder
+pub fn focused(own self, is_focused: bool = true) -> TextFieldBuilder
+pub fn el(self) -> Element
+pub struct TextAreaBuilder
+pub fn height(own self, px: f64) -> TextAreaBuilder
+pub fn label(own self, label: String) -> TextAreaBuilder
+pub fn focus(own self, handle: FocusHandle) -> TextAreaBuilder
+pub fn focused(own self, is_focused: bool = true) -> TextAreaBuilder
+pub fn el(self) -> Element
+pub struct ProgressBuilder
+pub fn max(own self, v: f64) -> ProgressBuilder
+pub fn label(own self, label: String) -> ProgressBuilder
+pub fn el(self) -> Element
+pub struct SliderBuilder
+pub fn range(own self, min_v: f64, max_v: f64) -> SliderBuilder
+pub fn label(own self, label: String) -> SliderBuilder
+pub fn on_change(own self, action: String) -> SliderBuilder
+pub fn on_drag(own self, action: String) -> SliderBuilder
+pub fn el(self) -> Element
+pub struct SelectBuilder
+pub fn selected(own self, idx: usize) -> SelectBuilder
+pub fn open(own self, flag: bool = true) -> SelectBuilder
+pub fn on_toggle(own self, action: String) -> SelectBuilder
+pub fn on_pick(own self, action: String) -> SelectBuilder
+pub fn el(self) -> Element
+pub struct ListBoxBuilder
+pub fn selected(own self, idx: usize) -> ListBoxBuilder
+pub fn selected_opt(own self, idx: usize?) -> ListBoxBuilder
+pub fn on_select(own self, action: String) -> ListBoxBuilder
+pub fn el(self) -> Element
+pub struct DataGridBuilder
+pub fn headers(own self, h: own List<String>) -> DataGridBuilder
+pub fn rows(own self, r: own List<List<String>>) -> DataGridBuilder
+pub fn on_cell(own self, action: String) -> DataGridBuilder
+pub fn el(self) -> Element
+pub struct DialogBuilder
+pub fn body(own self, el: own Element) -> DialogBuilder
+pub fn footer(own self, el: own Element) -> DialogBuilder
+pub fn el(own self) -> Element
+pub struct SplitterBuilder
+pub fn ratio(own self, r: f64) -> SplitterBuilder
+pub fn el(own self) -> Element
+pub struct Kit
+pub fn new(theme: KitTheme) -> Kit
+pub fn dark() -> Kit
+pub fn light() -> Kit
+pub fn from_theme(theme: Theme) -> Kit
+pub fn from_cx(cx: ViewCx) -> Kit
+pub fn accent(own self, c: Rgba) -> Kit
+pub fn radius(own self, px: f64) -> Kit
+pub fn root(self, content: own Element) -> Element
+pub fn root_overlays(self, content: own Element, overlays: own List<Element>) -> Element
+pub fn card(self, children: own List<Element>) -> Element
+pub fn section(self, title: String, children: own List<Element>) -> Element
+pub fn toolbar(self, children: own List<Element>) -> Element
+pub fn button(self, label: String) -> ButtonBuilder
+pub fn primary_btn(self, label: String, action: String) -> Element
+pub fn secondary_btn(self, label: String, action: String) -> Element
+pub fn danger_btn(self, label: String, action: String) -> Element
+pub fn checkbox(self, label: String, checked: bool) -> CheckboxBuilder
+pub fn switch(self, label: String, checked: bool) -> SwitchBuilder
+pub fn radio_group(self, id: String, options: own List<String>, selected: usize = 0usize) -> RadioGroupBuilder
+pub fn text_field(self, id: String, model: TextEditModel) -> TextFieldBuilder
+pub fn text_area(self, id: String, model: TextEditModel) -> TextAreaBuilder
+pub fn progress(self, id: String, value: f64) -> ProgressBuilder
+pub fn slider(self, id: String, value: f64) -> SliderBuilder
+pub fn numeric(self, id: String, value: f64, dec_tag: String = "", inc_tag: String = "") -> Element
+pub fn expander(self, id: String, title: String, expanded: bool, body: own Element, on_toggle: String = "") -> Element
+pub fn select(self, id: String, options: own List<String>, selected: usize = 0usize) -> SelectBuilder
+pub fn tabs(self, id: String, tabs: List<TabItemSpec>, active_id: String, panel: own Element, on_select: String = "") -> Element
+pub fn list_box(self, id: String, items: own List<String>) -> ListBoxBuilder
+pub fn tree(self, id: String, nodes: List<TreeNodeItem>, on_activate: String = "") -> Element
+pub fn data_grid(self, id: String, grid_state: VirtualGridState) -> DataGridBuilder
+pub fn dialog(self, id: String, title: String) -> DialogBuilder
+pub fn menu(self, id: String, items: List<MenuItemSpec>, on_select: String = "") -> Element
+pub fn command_palette(self, id: String, query: TextEditModel, items: List<CommandPaletteItem>, on_run: String = "") -> Element
+pub fn toasts(self, items: List<ToastItem>) -> Element
+pub fn splitter(self, id: String, left_pane: own Element, right_pane: own Element) -> SplitterBuilder
+pub fn date_picker(self, id: String, year: i32, month: i32, day: i32, on_open: String = "") -> Element
+
+## key_display.calx
+pub enum KeyDisplayOs: u8
+pub fn format_shortcut(spec: String, target_os: KeyDisplayOs = KeyDisplayOs.Host) -> String

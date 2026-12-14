@@ -1,0 +1,217 @@
+/// Accessibility roles, actions, node properties, and tree queries.
+import geometry.{Bounds, Point}
+
+pub enum AccessibilityRole: i32 {
+    None = 0
+    Generic = 1
+    Group = 2
+    Button = 3
+    Checkbox = 4
+    Switch = 5
+    Radio = 6
+    RadioGroup = 7
+    TextInput = 8
+    TextArea = 9
+    StaticText = 10
+    Heading = 11
+    Link = 12
+    List = 13
+    ListItem = 14
+    Tree = 15
+    TreeItem = 16
+    Table = 17
+    Row = 18
+    Cell = 19
+    ColumnHeader = 20
+    TabList = 21
+    Tab = 22
+    TabPanel = 23
+    Menu = 24
+    MenuItem = 25
+    Dialog = 26
+    AlertDialog = 27
+    Slider = 28
+    ProgressBar = 29
+    ComboBox = 30
+    ScrollArea = 31
+    Status = 32
+    Toolbar = 33
+    Splitter = 34
+    Image = 35
+}
+
+impl AccessibilityRole {
+    pub fn ax_role_name(self) -> String {
+        return match self {
+            Button => String("AXButton"),
+            Checkbox => String("AXCheckBox"),
+            Switch => String("AXCheckBox"),
+            Radio => String("AXRadioButton"),
+            RadioGroup => String("AXRadioGroup"),
+            TextInput => String("AXTextField"),
+            TextArea => String("AXTextArea"),
+            StaticText => String("AXStaticText"),
+            Heading => String("AXHeading"),
+            Link => String("AXLink"),
+            List => String("AXList"),
+            ListItem => String("AXRow"),
+            Tree => String("AXOutline"),
+            TreeItem => String("AXRow"),
+            Table => String("AXTable"),
+            Row => String("AXRow"),
+            Cell => String("AXCell"),
+            ColumnHeader => String("AXColumn"),
+            TabList => String("AXTabGroup"),
+            Tab => String("AXRadioButton"),
+            Menu => String("AXMenu"),
+            MenuItem => String("AXMenuItem"),
+            Dialog => String("AXSheet"),
+            AlertDialog => String("AXSheet"),
+            Slider => String("AXSlider"),
+            ProgressBar => String("AXProgressIndicator"),
+            ComboBox => String("AXPopUpButton"),
+            ScrollArea => String("AXScrollArea"),
+            Toolbar => String("AXToolbar"),
+            Splitter => String("AXSplitter"),
+            Image => String("AXImage"),
+            _ => String("AXGroup"),
+        }
+    }
+}
+
+pub enum AccessibilityAction: i32 {
+    Press = 0
+    Focus = 1
+    Increment = 2
+    Decrement = 3
+    SetValue = 4
+    Expand = 5
+    Collapse = 6
+    ShowMenu = 7
+}
+
+pub struct AccessibilityNode {
+    pub id: String
+    pub test_id: String? = none
+    pub parent_index: i32 = -1
+    pub role: AccessibilityRole = AccessibilityRole.Generic
+    pub label: String
+    pub help: String
+    pub value: String
+    pub placeholder: String
+    pub key_shortcut: String
+    pub bounds: Bounds = Bounds()
+    pub focus_id: u64? = none
+    pub disabled: bool = false
+    pub checked: bool? = none
+    pub selected: bool? = none
+    pub expanded: bool? = none
+    pub secure: bool = false
+    pub secure_len: i32 = 0
+    pub numeric_value: f64? = none
+    pub numeric_min: f64? = none
+    pub numeric_max: f64? = none
+    pub level: i32 = -1
+    pub pos_in_set: i32 = -1
+    pub set_size: i32 = -1
+    pub row_index: i32 = -1
+    pub col_index: i32 = -1
+    pub row_count: i32 = -1
+    pub col_count: i32 = -1
+    pub visible: bool = true
+    pub can_press: bool = false
+    pub can_focus: bool = false
+    pub selection_start: i32 = -1
+    pub selection_end: i32 = -1
+    pub caret_x_offset: f32 = -1.0f32
+    pub caret_y_offset: f32 = 0.0f32
+}
+
+impl AccessibilityNode {
+    pub fn new(id: String, role: AccessibilityRole, label: String) -> AccessibilityNode {
+        return AccessibilityNode {
+            id: id.copy(),
+            role,
+            label: label.copy(),
+            help: String(),
+            value: String(),
+            placeholder: String(),
+            key_shortcut: String(),
+        }
+    }
+
+    pub fn new_owned(id: own String, role: AccessibilityRole, label: own String) -> AccessibilityNode {
+        return AccessibilityNode {
+            id,
+            role,
+            label,
+            help: String(),
+            value: String(),
+            placeholder: String(),
+            key_shortcut: String(),
+        }
+    }
+}
+
+pub struct AccessibilityTree {
+    pub nodes: List<AccessibilityNode>
+    pub focused_index: i32 = -1
+}
+
+impl AccessibilityTree {
+    pub fn new() -> AccessibilityTree {
+        return AccessibilityTree { nodes: List<AccessibilityNode>(), focused_index: -1 }
+    }
+
+    pub fn clear(mut self) {
+        self.nodes.clear()
+        self.focused_index = -1
+    }
+
+    pub fn add_node(mut self, node: own AccessibilityNode) -> i32 {
+        let idx = i32.wrap(self.nodes.len())
+        self.nodes.push(node)
+        return idx
+    }
+
+    pub fn find_by_id(self, id: String) -> AccessibilityNode? {
+        for n in self.nodes {
+            if n.id == id {
+                return some(n.copy())
+            }
+        }
+        return none
+    }
+
+    pub fn find_by_role(self, role: AccessibilityRole) -> List<AccessibilityNode> {
+        var out = List<AccessibilityNode>()
+        for n in self.nodes {
+            if n.role == role and n.visible {
+                out.push(n.copy())
+            }
+        }
+        return out
+    }
+
+    pub fn hit_test(self, p: Point) -> AccessibilityNode? {
+        var i = self.nodes.len()
+        while i > 0 {
+            i -= 1
+            if self.nodes[i].visible and self.nodes[i].bounds.contains(p) {
+                return some(self.nodes[i].copy())
+            }
+        }
+        return none
+    }
+}
+
+@test
+fn test_accessibility_tree() {
+    var tree = AccessibilityTree.new()
+    var btn = AccessibilityNode.new("submit", AccessibilityRole.Button, "Save")
+    btn.bounds = Bounds.new(10.0f32, 20.0f32, 80.0f32, 32.0f32)
+    btn.can_press = true
+    _ = tree.add_node(btn)
+    assert(tree.find_by_role(AccessibilityRole.Button).len() == 1)
+    assert(tree.hit_test(Point.new(25.0f32, 30.0f32))!.id == "submit")
+}

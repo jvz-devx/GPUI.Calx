@@ -1,0 +1,10 @@
+[package]
+name = "gpx_devtools"
+version = "0.1.0"
+description = "Inspector, frame profiler, and stale-view diagnostics for GPUI.Calx"
+company = "jvz-devx"
+copyright = "Copyright (c) 2026 jvz-devx"
+
+[dependencies]
+gpx = { path = "../gpx" }
+gpx_kit = { path = "../gpx_kit" }
